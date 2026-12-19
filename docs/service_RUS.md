@@ -8,32 +8,27 @@ Listener следует запускать как foreground-процесс Pyth
 
 ## Перед установкой
 
-По [инструкции установки](../INSTALL_RUS.md) собери выбранный профиль
-на Python 3.12 в отдельном каталоге. В Kubuntu 26.04 для этого подходит uv.
-Создай ссылку `.venv` на проверенное окружение и подготовь модели.
-Проверь файлы и доступность локальных служб без записи микрофона
+Собери [окружение Python 3.12](../INSTALL_RUS.md), создай ссылку `.venv`
+на проверенный каталог и подготовь модели. Проверь `config/config.json`
+для пользователя, от которого будет работать служба.
+
+- `audio.input.device_index` выбирает микрофон, а
+  `audio.processing.aec.loopback_source_name` — монитор вывода.
+- Для машины без GPU оставь `audio.stt.device="auto"` и выбери
+  `speech_gate.model.device="cpu"`.
+- Подготовь голос Piper или временно задай `speaker.enabled=false`.
+- Для `assistant.provider="codex"` проверь `codex login status`.
+  Для работы без отправки текста выбери `local`. Настройки шлюза
+  относятся только к [OpenClaw](openclaw_RUS.md).
+
+Проверь модели и зависимости без записи с микрофона.
 
 ```bash
 .venv/bin/python -m utils.gigaam_model --check
 .venv/bin/python -m utils.doctor
 ```
 
-Затем настройте `config/config.json` для этой машины:
-
-- `audio.input.device_index`, если микрофон по умолчанию неправильный.
-- `audio.processing.aec.loopback_source_name`, если AEC должен использовать определенный
-  monitor-источник.
-- `audio.stt.device` и `speech_gate.model.device`, особенно на машинах только с
-  CPU.
-- `speaker.enabled=false` для первого запуска или установите реальные пути
-  `speaker.piper.command` и `speaker.piper.model`.
-- `assistant.provider` выбирает `codex`, `local` или `openclaw`. Для Codex проверь
-  `codex login status` от имени пользователя службы и укажи абсолютный путь
-  `assistant.codex_command`, если CLI отсутствует в PATH службы.
-- Только для OpenClaw нужны `openclaw.gateway_url`, `openclaw.gateway_token` и `openclaw.session_key`, если ваш
-  шлюз OpenClaw не использует настройки по умолчанию.
-
-Перед созданием службы выполните ручной smoke-тест:
+Выполни первый запуск вручную, если Listener ещё не запущен.
 
 ```bash
 .venv/bin/python main.py
@@ -122,28 +117,36 @@ Listener пишет в stdout/stderr, а journald собирает и ротир
 
 ## Остановить и перезапустить
 
-```bash
-.venv/bin/python utils/listenerctl.py speech_gate_reset --reason manual
-systemctl --user reload listener.service
-.venv/bin/python utils/listenerctl.py stop --reason manual
-systemctl --user restart listener.service
-systemctl --user stop listener.service
-```
+Выбери действие по задаче. Команды в таблице независимы.
 
-Unit systemd использует `listenerctl stop` для корректного завершения работы.
-Команда `ExecStop` работает в режиме best effort, поэтому unit не переходит в состояние
-строя, если Listener уже остановился через `/shutdown`. Если процесс не завершится в
-течение `TimeoutStopSec`, systemd завершит его.
+| Задача | Команда | Что произойдёт |
+| --- | --- | --- |
+| Применить настройки микрофона, пауз, модели или ассистента | `systemctl --user restart listener.service` | Процесс заново прочитает `config/config.json`. В режиме Codex следующий запрос начнёт новый диалог. |
+| Восстановить громкость после прерывания | `systemctl --user reload listener.service` | Выполняется `speech_gate_reset`. Сохраняются текущий процесс и контекст Codex. |
+| Освободить микрофон | `systemctl --user stop listener.service` | Служба остановится. Запустить её снова можно командой `systemctl --user start listener.service`. |
 
-`systemctl --user reload listener.service` подключен к пути мягкого восстановления
-Listener. Он запускает `listenerctl.py speech_gate_reset --reason systemd-reload`,
-который возвращает `speech_gate` в `normal`, повторно включает `speaker`, прерывает
-воспроизведение зависшего ответа и принудительно восстанавливает громкость без перезапуска
-процесса Python. В системах PipeWire/WirePlumber он также восстанавливает сохраненные
-базовые уровни приглушения из `state/ducking_state.json` и нормализует настройки
-выходного маршрута Speaker/Listener, поэтому перезагрузка — это первая команда
-восстановления, которую следует попробовать после неудачного перебивания или
-прерванного длительного ответа.
+`reload` возвращает SpeechGate в `normal`, включает озвучку, прерывает
+воспроизведение и восстанавливает громкость. В PipeWire/WirePlumber
+используются сохранённые уровни из `state/ducking_state.json`.
+Для ручного запуска ту же операцию выполняет
+`.venv/bin/python utils/listenerctl.py speech_gate_reset --reason manual`.
+Изменения файла конфигурации вступают в силу после `restart`.
+
+`ExecStop` вызывает `listenerctl stop`. Если процесс уже остановился через
+`/shutdown`, ошибка этой команды игнорируется. После `TimeoutStopSec` systemd
+завершит оставшийся процесс.
+
+### Диалоги Codex при запуске службы
+
+Шаблон [listener.service](../deploy/systemd/listener.service) задаёт
+`PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin`. Если терминал находит
+`codex` в другом каталоге, укажи путь из `command -v codex` в
+`assistant.codex_command` и перезапусти службу. Проверь
+`.venv/bin/python utils/listenerctl.py ready --json` и `components.codex_input`.
+
+Открой [«Диалоги Listener»](codex_RUS.md) от того же пользователя и с тем же
+`CODEX_HOME`, что и у службы. Просмотр запускается отдельно и не включает
+микрофон. История предыдущего разговора остаётся доступной после перезапуска.
 
 ## Строгий запуск
 
@@ -152,15 +155,17 @@ Listener. Он запускает `listenerctl.py speech_gate_reset --reason sys
 компонент, включите это в `config/config.json`:
 
 ```json
-"service": {
-  "strict_startup": true
+{
+  "service": {"strict_startup": true}
 }
 ```
 
-Важнейшими компонентами являются аудиовход, SpeechGate, выбранный канал ассистента и
+Критические компоненты включают захват звука, STT, SpeechGate, выбранный канал ассистента и
 Speaker при `speaker.enabled=true`.
 
-Изменения режима выполнения сохраняются локально в `state/runtime_state.json`. Этот файл
+Режим SpeechGate и состояние озвучки сохраняются в `state/runtime_state.json`.
+После перезапуска могут восстановиться `standby` и выключенная озвучка.
+Проверь `listenerctl.py status` и `listenerctl.py speaker status`. Этот файл
 создается Listener на установленном компьютере и намеренно не поставляется в выпусках.
 
 Рекомендуемое внедрение:

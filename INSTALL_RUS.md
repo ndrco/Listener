@@ -6,6 +6,31 @@
 ведёт Codex CLI. В разделе 3 описан и локальный режим. Раздел 7 нужен только для
 установок с OpenClaw. Пример для Windows — `config/config.windows.example.json`.
 
+Если Listener уже установлен, начни с [обновления](#обновление-существующей-установки).
+Для первого запуска следуй разделам 1–5. Все пути указаны от корня проекта.
+
+## Обновление существующей установки
+
+1. Сохрани вне Git прежний `config/config.json` и цель ссылки `.venv`.
+   Подготовь новое окружение Python 3.12 по разделу 2 в отдельном каталоге.
+   Сохрани старое окружение и модели до проверки новой версии.
+2. Обнови раздел `audio.stt` по [схеме GigaAM](docs/stt_RUS.md#настройки-audiostt).
+   Удали старые поля Whisper, включая `model`, `download_root` и `compute_type`.
+   Скачай и проверь снимок GigaAM по разделу 3. Для CPU укажи
+   `speech_gate.model.device="cpu"`.
+3. Явно выбери `assistant.provider`. Для [голосового диалога Codex](docs/codex_RUS.md)
+   перенеси также `speech_gate.assistant_names` и проверь, что
+   `events.llm.assistant_reply` отличается от тем входящих сообщений.
+   Старые конфигурации без `assistant` используют OpenClaw.
+4. Если в прежнем `audio.buffer` осталось `post_roll_ms=50`, для более длинных
+   пауз задай `post_roll_ms=800` и `max_silence_ms=1000`. Проверь
+   `queue_maxsize=8`. [Проверка пауз](docs/audio_RUS.md#проверка-пауз)
+   работает без подключения к ассистенту.
+5. Останови предыдущий экземпляр перед переключением окружения. Проверь
+   `utils.doctor`, затем запусти Listener и проверь `ready --json`.
+   При откате останови Listener, верни предыдущую версию кода, конфигурацию
+   и окружение вместе, затем запусти снова.
+
 ## 1. Системные зависимости
 
 Оставь штатный PipeWire. Установи библиотеки и средства сборки для WebRTC VAD.
@@ -93,60 +118,52 @@ python -m pytest -q
 
 ### Выбор ассистента
 
-В `config/config.json` выбран `assistant.provider="codex"`. Установи
-[Codex CLI](https://developers.openai.com/codex/cli/) и выполни в терминале
-того же пользователя, под которым работает Listener
+В [конфигурации репозитория](config/config.json) выбран `codex`. Для этого
+режима установи [Codex CLI](https://developers.openai.com/codex/cli/) под
+тем же пользователем, что и Listener. Выполни `codex login`, выбери ChatGPT
+и проверь вход.
 
 ```bash
 codex --version
 codex login status
+```
+
+- **`codex`** отправляет текст принятых фраз отдельному сеансу CLI. В режиме
+  `normal` запросы могут пройти без имени. Настройки, таймауты и границы
+  доступа описаны в [руководстве по Codex](docs/codex_RUS.md).
+- **`local`** оставляет распознавание, SpeechGate и локальный API без передачи
+  текста ассистенту. Укажи `"provider": "local"` в `assistant` до запуска
+  микрофона. Для этого режима CLI устанавливать не нужно.
+- **`openclaw`** требует настройки из раздела 7.
+
+### Проверка перед запуском
+
+```bash
 .venv/bin/python -m utils.doctor
 ```
 
-Если вход ещё не выполнен, запусти `codex login` и выбери ChatGPT.
-Если команда недоступна службе, пропиши абсолютный путь в `assistant.codex_command`.
-Проверена версия CLI 0.146.0. Диагностика проверяет локальную авторизацию,
-библиотеки, веса, права на `state/` и аудиосервер без записи и отправки запросов модели.
-При ошибке возвращается код 1.
-
-- **`codex`** передаёт текст принятых фраз в [`codex exec`](https://learn.chatgpt.com/docs/non-interactive-mode)
-  через stdin. При первом обращении создаётся отдельный диалог. До перезапуска
-  Listener продолжает его по точному ID. CLI может сохранять историю на диске.
-  История открытого чата IDE не используется. Для отключения отправки текста
-  выбери `local` до запуска микрофона.
-- **`local`** оставляет распознавание, SpeechGate и локальный API. Пересылка
-  ассистенту выключена. Доступность файлового синтеза зависит от настроек TTS.
-- **`openclaw`** включает отдельный путь из раздела 7. Для обратной совместимости
-  старые конфиги без секции `assistant` используют прежнюю схему.
-
-Listener запускает Codex из временного каталога в режиме `read-only`, без
-пользовательского `config.toml`. Для каждого голосового запроса отключены
-команды оболочки, снимок её окружения, веб-поиск, приложения, плагины и хуки.
-Это сокращает время запуска и действует только в процессе CLI, который создал Listener.
-В режиме SpeechGate `normal` фразы могут уходить в Codex без обращения по имени.
-В течение 10 секунд после принятого запроса фильтр также пропускает продолжение разговора.
-По умолчанию
-`assistant.timeout_s=120`. Только финальный ответ поступает в `llm/assistant_reply`.
-«Кодекс, стоп» прерывает локальный процесс, очищает очередь и останавливает речь.
-Выключение озвучки оставляет пересылку включённой. При ошибке Listener не повторяет
-фразу автоматически и не отправляет её другому провайдеру.
+Команда проверяет зависимости, модели, запись в `state/`, аудиосервер
+и выбранного провайдера без захвата микрофона и запросов к модели.
+При ошибке возвращается код 1. Проверь строки `FAIL`. Для классификатора
+SpeechGate нужны `config.json`, `model.safetensors` или `pytorch_model.bin`
+и `tokenizer.json` или `vocab.txt` в каталоге `speech_gate.model.path`.
 
 ## 4. Аудиоустройства
 
-Перечислите все аудиоустройства и источники PipeWire/PulseAudio:
+Посмотри список устройств и источников PipeWire/PulseAudio.
 
 ```bash
 .venv/bin/python utils/list_devices.py
 ```
 
-Список только кандидатов на monitor/loopback:
+Для выбора источника эхоподавления выведи только мониторы.
 
 ```bash
 .venv/bin/python utils/list_devices.py --monitors
 ```
 
-Для Linux AEC `config/config.json` может использовать псевдонимы источника
-Pulse/PipeWire:
+В Linux для автоматического выбора монитора текущего вывода в
+`config/config.json` используется следующий фрагмент.
 
 ```json
 {
@@ -163,13 +180,13 @@ Pulse/PipeWire:
 }
 ```
 
-Быстрая проверка микрофона:
+Для проверки уровня микрофона запусти измерение на 10 секунд.
 
 ```bash
 .venv/bin/python utils/meter_fast.py --duration 10
 ```
 
-Проверка AEC:
+Для проверки эхоподавления запусти измерение на 30 секунд.
 
 ```bash
 .venv/bin/python utils/AEC_meter.py --aec --pulse \
@@ -180,167 +197,53 @@ Pulse/PipeWire:
 
 ## 5. Запуск Listener
 
+Убедись, что служба и другой экземпляр Listener не используют микрофон.
+Если хочешь сначала проверить распознавание и паузы без отправки текста,
+выполни [локальный тест](docs/audio_RUS.md#проверка-пауз) и закрой его.
+
 ```bash
 .venv/bin/python main.py
 ```
 
-В другом терминале проверьте API локального управления:
-
-```bash
-curl -s http://127.0.0.1:18790/ | jq
-curl -s http://127.0.0.1:18790/speech-gate/status | jq
-curl -s http://127.0.0.1:18790/speaker/status | jq
-```
-
-Переключите SpeechGate во временный режим общения:
-
-```bash
-.venv/bin/python utils/listenerctl.py chatty --ttl 60
-```
-
-Вернитесь в нормальное состояние:
-
-```bash
-.venv/bin/python utils/listenerctl.py normal
-```
-
-Проверьте состояние выполнения Speaker:
-
-```bash
-.venv/bin/python utils/listenerctl.py speaker status
-```
-
-## 6. Установка как службы
-
-Запустите Listener вручную один раз, прежде чем устанавливать его в качестве службы. Это
-значительно упрощает просмотр ошибок аудиоустройства, модели и конфигурации ассистента
-непосредственно в терминале.
-
-После успешной ручной smoke-проверки установите службу Linux `systemd --user` для
-текущего checkout:
-
-```bash
-.venv/bin/python utils/install_user_service.py
-systemctl --user start listener.service
-```
-
-Проверьте работоспособность и готовность:
+В другом терминале проверь готовность, режим и озвучку.
 
 ```bash
 .venv/bin/python utils/listenerctl.py health
-.venv/bin/python utils/listenerctl.py ready
+.venv/bin/python utils/listenerctl.py ready --json
+.venv/bin/python utils/listenerctl.py status
+.venv/bin/python utils/listenerctl.py speaker status
 ```
 
-Следите за журналами:
+Для `codex` открой `.venv/bin/python -m utils.dialogues` и проведи
+[первый разговор](docs/codex_RUS.md#первый-разговор). Для `local`
+ожидается отсутствие ответов ассистента. Останови ручной запуск через
+`Ctrl+C` перед установкой службы.
+
+## 6. Установка как службы
+
+После успешной ручной проверки останови `main.py`. Если хочешь запускать
+Listener при входе в Linux, установи пользовательскую службу из корня
+проекта. Параметр `--start` также запускает её сразу. Для пробного запуска
+без автозапуска добавь `--no-enable` при первой установке.
 
 ```bash
-journalctl --user -u listener.service -f
+.venv/bin/python utils/install_user_service.py --start
+.venv/bin/python utils/listenerctl.py health
+.venv/bin/python utils/listenerctl.py ready --json
 ```
 
-Корректно остановите работающую службу:
-
-```bash
-.venv/bin/python utils/listenerctl.py stop --reason manual
-```
-
-Полный рабочий процесс службы, включая запуск при входе в систему, перезапуск, удаление,
-пользовательские пути checkout и строгий режим запуска, см. в
-[docs/service_RUS.md](docs/service_RUS.md).
-
-Изменения режима выполнения сохраняются в `state/runtime_state.json` на установленном
-компьютере. Свежие выпуски не включают этот файл, поэтому новая установка начинается с
-`config/config.json`.
+Дождись загрузки моделей перед проверкой готовности. Если служба не
+запустилась, посмотри `journalctl --user -u listener.service -n 80`.
+Для остановки и отключения автозапуска выполни
+`systemctl --user disable --now listener.service`. [Инструкция для systemd](docs/service_RUS.md)
+описывает предварительный просмотр, восстановление звука, перезапуск и удаление.
 
 ## 7. Дополнительная интеграция OpenClaw
 
-Listener отправляет принятые фразы на OpenClaw через:
-
-```bash
-openclaw gateway call chat.send
-```
-
-Минимальная конфигурация:
-
-```json
-{
-  "assistant": {"provider": "openclaw"},
-  "openclaw": {
-    "enabled": true,
-    "command": "openclaw",
-    "source_topic": "llm/accepted_phrase",
-    "session_key": "main"
-  }
-}
-```
-
-Установите входящие в комплект навыки OpenClaw:
-
-```bash
-OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
-mkdir -p "$OPENCLAW_WORKSPACE/skills"
-for skill in listener-control listener-speaker-off listener-tts-file; do
-  rm -rf "$OPENCLAW_WORKSPACE/skills/$skill"
-  cp -R "openclaw/skills/$skill" "$OPENCLAW_WORKSPACE/skills/"
-done
-```
-
-Добавьте локальные примечания Listener к OpenClaw `TOOLS.md`:
-
-```bash
-OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
-cat >> "$OPENCLAW_WORKSPACE/TOOLS.md" <<EOF
-
-### Listener
-- LISTENER_HOME=$(pwd)
-- Control URL: http://127.0.0.1:18790
-- Use: $OPENCLAW_WORKSPACE/skills/listener-control/scripts/listener-control
-EOF
-```
-
-Запустите команду из корня репозитория Listener, чтобы в `LISTENER_HOME` был записан
-текущий путь проекта. Скрипт навыка также проверяет переменные окружения,
-Listener `config/config.json` и общим локальным путям.
-
-При желании добавьте короткое постоянное примечание к OpenClaw `AGENTS.md`, чтобы агент
-распознавал, что некоторые сообщения чата могут поступать от Listener в виде голосовых
-расшифровок:
-
-```bash
-OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
-cat >> "$OPENCLAW_WORKSPACE/AGENTS.md" <<'EOF'
-
-## Listener Voice Input
-
-Some messages may come from Listener as voice transcripts through OpenClaw
-chat.send. When the user asks to change listening behavior, use the
-listener-control skill: chatty for conversation mode, mute for name-only mode,
-standby only with TTL, and normal to return to default filtering. For disabling
-spoken replies, use listener-speaker-off or `listener-control speaker off`.
-EOF
-```
-
-После этого OpenClaw может использовать навык `listener-control` для таких фраз, как:
-
-- "включить режим разговора" -> `chatty --ttl 600`
-- "тихий режим" -> `mute`
-- "не слушать пять минут" -> `standby --ttl 300`
-- «вернуться к обычному режиму прослушивания» -> `normal`
-- "включить активное прослушивание" -> `chatty --ttl 600`
-- "выключить активное прослушивание" -> `mute`
-
-При постоянном бэкенде VoxCPM2 или CosyVoice3 навык `listener-tts-file` позволяет
-OpenClaw сохранять текст в WAV через уже существующий worker Listener. Для поиска
-локального пути, URL и токена он использует установленный helper `listener-control`.
-См. [docs/neural-tts_RUS.md](docs/neural-tts_RUS.md#создание-wav-без-второго-tts-процесса).
-
-Listener также автоматически считывает имя помощника OpenClaw из файла идентификации
-области OpenClaw `IDENTITY.md`. Поддерживаемые ключи: `Name:` и `Имя:`.
-
-Голосовые ответы также зависят от событий чата шлюза OpenClaw. Здоровое состояние – это:
-
-- шлюз OpenClaw доступен по адресу `speaker.gateway.url`;
-- `listenerctl speaker status` показывает `agent=running gateway=connected`;
-- нет поля `error=...` в выводе состояния.
+Пропусти этот раздел для `codex` и `local`. Для отправки через OpenClaw
+выбери `assistant.provider="openclaw"` и `openclaw.enabled=true`.
+Настрой шлюз и проверь соответствие `openclaw.session_key` и
+`speaker.gateway.session_key`. См. [подключение и установку навыков](docs/openclaw_RUS.md).
 
 ## 8. Тесты
 

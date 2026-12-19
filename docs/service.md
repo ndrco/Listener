@@ -8,28 +8,27 @@ PipeWire/PulseAudio session, and the selected assistant environment.
 
 ## Before Installing
 
-Follow the [installation guide](../INSTALL.md) to create a versioned Python 3.12
-environment for your profile. Use uv on Kubuntu 26.04. Point `.venv` to the
-tested environment and prepare the models. Check local files and services
-without recording audio
+Build the [Python 3.12 environment](../INSTALL.md), point `.venv` to the
+tested directory and prepare the models. Review `config/config.json` for
+the service account.
+
+- `audio.input.device_index` selects the microphone and
+  `audio.processing.aec.loopback_source_name` selects the output monitor.
+- On CPU hosts keep `audio.stt.device="auto"` and set
+  `speech_gate.model.device="cpu"`.
+- Prepare the Piper voice or temporarily set `speaker.enabled=false`.
+- For `assistant.provider="codex"` check `codex login status`. Choose
+  `local` to disable forwarding. Gateway settings apply only to
+  [OpenClaw](openclaw.md).
+
+Run the model and dependency checks without recording audio.
 
 ```bash
 .venv/bin/python -m utils.gigaam_model --check
 .venv/bin/python -m utils.doctor
 ```
 
-Then configure `config/config.json` for this machine:
-
-- `audio.input.device_index` if the default microphone is wrong.
-- `audio.processing.aec.loopback_source_name` if AEC should use a specific monitor source.
-- `audio.stt.device` and `speech_gate.model.device`, especially on CPU-only machines.
-- `speaker.enabled=false` for the first run, or set real `speaker.piper.command` and `speaker.piper.model` paths.
-- `assistant.provider` selects `codex`, `local` or `openclaw`. For Codex, check
-  `codex login status` under the service account. Set `assistant.codex_command`
-  to an absolute path if needed for the service PATH.
-- For OpenClaw only, set `openclaw.gateway_url`, `openclaw.gateway_token`, and `openclaw.session_key` if your OpenClaw Gateway is not using the defaults.
-
-Run one manual smoke test before creating the service:
+Start Listener manually if it is not already running.
 
 ```bash
 .venv/bin/python main.py
@@ -118,27 +117,35 @@ Listener writes to stdout/stderr, and journald handles collection and rotation.
 
 ## Stop and Restart
 
-```bash
-.venv/bin/python utils/listenerctl.py speech_gate_reset --reason manual
-systemctl --user reload listener.service
-.venv/bin/python utils/listenerctl.py stop --reason manual
-systemctl --user restart listener.service
-systemctl --user stop listener.service
-```
+Choose the command that matches the task. These are independent operations.
 
-The systemd unit uses `listenerctl stop` for graceful shutdown. The `ExecStop`
-command is best-effort, so the unit does not fail if Listener already stopped
-itself through `/shutdown`. If the process does not exit within
-`TimeoutStopSec`, systemd will terminate it.
+| Task | Command | Effect |
+| --- | --- | --- |
+| Apply microphone, pause, model or assistant settings | `systemctl --user restart listener.service` | A new process reads `config/config.json`. The next Codex request starts a new conversation. |
+| Recover volume after interruption | `systemctl --user reload listener.service` | Runs `speech_gate_reset`, keeping the process and Codex context alive. |
+| Release the microphone | `systemctl --user stop listener.service` | Stops the service. Start it again with `systemctl --user start listener.service`. |
 
-`systemctl --user reload listener.service` is wired to Listener's soft recovery
-path. It runs `listenerctl.py speech_gate_reset --reason systemd-reload`,
-which returns `speech_gate` to `normal`, re-enables `speaker`, interrupts
-stuck reply playback, and forces ducking volumes to restore without restarting
-the Python process. On PipeWire/WirePlumber systems it also restores persisted
-ducking baselines from `state/ducking_state.json` and normalizes the
-Speaker/Listener output route settings, so reload is the first recovery command
-to try after a bad barge-in or interrupted long response.
+`reload` restores `normal` mode, enables spoken replies, interrupts playback
+and restores volume. On PipeWire/WirePlumber this includes levels saved in
+`state/ducking_state.json`. For a terminal process the equivalent is
+`.venv/bin/python utils/listenerctl.py speech_gate_reset --reason manual`.
+Edits to the configuration file require a restart.
+
+`ExecStop` calls `listenerctl stop` and ignores failure when Listener has
+already exited via `/shutdown`. After `TimeoutStopSec`, systemd terminates
+any remaining process.
+
+### Codex conversations under systemd
+
+The [listener.service template](../deploy/systemd/listener.service) sets
+`PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin`. If your terminal finds
+`codex` elsewhere, put the path from `command -v codex` in
+`assistant.codex_command` and restart the service. Check
+`components.codex_input` with `.venv/bin/python utils/listenerctl.py ready --json`.
+
+Open [Listener Dialogues](codex.md) as the same user and with the same
+`CODEX_HOME` as the service. The viewer runs independently without opening
+the microphone. History remains available across service restarts.
 
 ## Strict Startup
 
@@ -147,17 +154,18 @@ service startup fail when a critical component cannot start, enable this in
 `config/config.json`:
 
 ```json
-"service": {
-  "strict_startup": true
+{
+  "service": {"strict_startup": true}
 }
 ```
 
-Critical components are audio input, SpeechGate, the selected assistant transport, and
+Critical components include audio capture, STT, SpeechGate, the selected assistant transport and
 Speaker when `speaker.enabled=true`.
 
-Runtime mode changes are stored locally in `state/runtime_state.json`. That file
-is created by Listener on the installed machine and is intentionally not shipped
-in releases.
+SpeechGate mode and playback changes persist in `state/runtime_state.json`.
+A restart may restore `standby` or disabled playback. Check `listenerctl.py status`
+and `listenerctl.py speaker status` after starting the service. The runtime state
+file stays on the machine and is excluded from releases.
 
 Recommended rollout:
 

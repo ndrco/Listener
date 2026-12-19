@@ -1,570 +1,148 @@
 # Listener
 
-[English version](README.md)
+[English version](README.md) · [Установка и обновление](INSTALL_RUS.md) · [Голосовые диалоги](docs/codex_RUS.md) · [Настройка пауз](docs/audio_RUS.md#проверка-пауз)
 
-Listener распознаёт речь локально с помощью GigaAM Multilingual v2.
-SpeechGate отбирает обращения, Codex CLI получает текст и возвращает ответ для
-озвучки через Piper. В [конфигурации](config/config.json) выбран отдельный
-диалог Codex с входом через ChatGPT. Он не связан с открытым чатом IDE.
+Listener позволяет разговаривать с Codex через микрофон и читать историю
+в браузере. GigaAM Multilingual v2 распознаёт речь на компьютере, SpeechGate
+выбирает обращения, а Piper озвучивает ответ. В обычном режиме можно задать
+вопрос как со словом «Кодекс», так и без него.
 
-**[Диалоги Listener](utils/dialogues.py)** открываются в браузере командой
-`.venv/bin/python -m utils.dialogues` из корня проекта. Для ярлыка в меню
-приложений Linux один раз выполни `.venv/bin/python -m utils.dialogues --install`.
-Чтобы убрать ярлык, удали только созданный файл `listener-dialogues.desktop` по
-пути, который напечатала команда. Просмотр работает и при остановленном микрофоне.
-
-Страница раз в секунду проверяет журнал Codex CLI в `$CODEX_HOME/sessions`
-(обычно `~/.codex/sessions`). Она показывает вопросы и итоговые ответы по мере
-записи. Команды, которые Listener выполнил сам, и промежуточный текст не выводятся.
-Поиск работает по всем репликам. При выборе старого сеанса новые сообщения
-не переключают страницу. Кнопка «К последнему» возвращает к текущему диалогу.
-
-Просмотр использует локальный адрес и временный ключ. Если браузер не открылся,
-выполни `.venv/bin/python -m utils.dialogues --no-browser` и открой напечатанную
-ссылку на этой машине. Не пересылай её. Через пять минут без запросов страницы
-просмотр завершится. Повторно открывай его из меню или командой. Удаление
-сеанса из локальной истории CLI убирает его и из просмотра. Список зависит
-от формата журналов Codex CLI, проверенного на версии 0.146.0.
-
-**Перед первым запуском** проверь `codex login status`. В режиме `codex` текст
-принятых фраз отправляется в Codex. Для локальной проверки без пересылки задай
-`assistant.provider="local"`. [Настройка и ограничения](INSTALL_RUS.md#3-локальные-модели-и-проверка).
-
-Проект в первую очередь ориентирован на Linux, а совместимость с Windows поддерживается
-посредством примера конфигурации для конкретной платформы в
-`config/config.windows.example.json`.
-
-## Возможности
-
-- Захват микрофона через `sounddevice`.
-- Loopback-захват через Linux PipeWire/PulseAudio для источников мониторинга AEC.
-- Поддержка WASAPI loopback в Windows.
-- LiveKit AEC, дополнительный NS/HPF/AGC, пользовательское шумоподавление и VAD.
-- Гибридный конвейер VAD: WebRTC + Silero.
-- GigaAM Multilingual v2 с переходом на CPU при нехватке видеопамяти.
-- SpeechGate с обращениями «Кодекс» и `Codex` и локальными командами.
-- API управления SpeechGate во время работы и `utils/listenerctl.py`.
-- Дополнительные короткие звуковые индикаторы отклоненных, перенаправленных и локальных
-  событий управления.
-- Встроенная локальная озвучка через Piper, VoxCPM2 или CosyVoice3.
-- Создание WAV через общий нейронный движок или отдельный процесс VoxCPM2.
-- Входящие в комплект навыки OpenClaw для управления Listener и создания WAV.
-
-## Конвейер
-
-```text
-Microphone -> AudioProcessor -> BufferedSpeechWriter -> StreamingTranscriber
-           -> llm/input_text -> SpeechGateAgent -> llm/accepted_phrase
-           -> CodexInputAgent -> codex exec
-```
-
-Путь ответа, если голосовые ответы включены:
-
-```text
-Codex -> llm/assistant_reply -> SpeakerAgent -> SpeechEngine -> local playback
-Client -> Control API -> neural worker -> WAV file
-```
-
-Основные модули:
-
-- `agents/` — оркестрация компонентов во время работы.
-- `audio/` — микрофон, обработка, буферизация и STT.
-- `core/` — конфиг, шина событий и логирование.
-- `llm/` — SpeechGate логика направленной речи.
-- `utils/` — CLI диагностики и управления.
-- `openclaw/skills/` — OpenClaw набор навыков рабочего пространства.
+**Что передаётся ассистенту.** В [конфигурации репозитория](config/config.json)
+выбран `codex`. В Codex CLI уходит текст принятых фраз. Звук обрабатывается
+локально. Для проверки без передачи текста выбери `local` до запуска микрофона.
+OpenClaw для обоих вариантов не требуется.
 
 ## Быстрый старт
 
-Выбери профиль CPU, CUDA или CUDA с VoxCPM2 и создай `.venv` по
-[инструкции установки](INSTALL_RUS.md). Для Kubuntu 26.04 используй Python 3.12 через uv.
-Подготовь Silero VAD, SpeechGate и голос Piper. Затем запусти из корня проекта
+1. Выполни [установку](INSTALL_RUS.md). Для Linux нужен Python 3.12. Выбери
+   профиль CPU, CUDA 12.8 или CUDA 12.8 с VoxCPM2. Подготовь GigaAM, Silero VAD,
+   классификатор SpeechGate и голос Piper. Веса моделей в Git не входят.
+2. Выбери `assistant.provider` в `config/config.json`. При переходе со старой
+   версии проверь этот раздел явно. Без него сохраняется маршрут OpenClaw.
+
+| Провайдер | Что происходит с принятыми фразами |
+| --- | --- |
+| `codex` | Codex CLI ведёт отдельный разговор. Для входа через ChatGPT выполни `codex login`, затем `codex login status`. |
+| `local` | Работают распознавание, SpeechGate и локальный API. Запросы к ассистенту отключены. |
+| `openclaw` | Для отправки через шлюз включи также `openclaw.enabled`. См. [настройку OpenClaw](docs/openclaw_RUS.md). |
+
+Проверь установку из корня проекта. Обе команды выполняются без записи звука.
 
 ```bash
-.venv/bin/python -m utils.gigaam_model
+.venv/bin/python -m utils.gigaam_model --check
 .venv/bin/python -m utils.doctor
+```
+
+Запусти один экземпляр Listener. Команда открывает микрофон.
+
+```bash
 .venv/bin/python main.py
 ```
 
-В другом терминале:
+Во втором терминале проверь готовность и открой историю для режима `codex`.
 
 ```bash
-curl -s http://127.0.0.1:18790/ | jq
-.venv/bin/python utils/listenerctl.py status
-```
-
-## Запуск как службы
-
-В Linux рекомендуется запускать Listener как службу `systemd --user` после успешной
-первой ручной smoke-проверки:
-
-```bash
-.venv/bin/python utils/install_user_service.py --start
 .venv/bin/python utils/listenerctl.py ready
-journalctl --user -u listener.service -f
+.venv/bin/python utils/listenerctl.py status
+.venv/bin/python -m utils.dialogues
 ```
 
-Установщик создаёт unit-файл для пути текущего checkout. См.
-[docs/service_RUS.md](docs/service_RUS.md) для установки, проверок готовности, журналов,
-перезапуска, удаления и поведения строгого запуска.
+Если `status` показывает `standby`, сначала скажи «Кодекс, говори».
+Скажи «Кодекс, сколько будет семь плюс пять?». В браузере появятся вопрос и
+итоговый ответ. Для остановки ручного запуска нажми `Ctrl+C` в первом терминале.
 
-## Конфигурация
+## Где читать разговор
 
-Основные настройки времени выполнения находятся в `config/config.json`.
-
-Важные разделы:
-
-- `control` — HTTP API локальной среды выполнения для управления режимом SpeechGate.
-- `assistant` — выбор `codex`, `local` или `openclaw`, команда Codex и таймаут.
-- `openclaw` — настройки дополнительной интеграции с OpenClaw.
-- `speaker` — встроенная TTS-озвучка ответов ассистента, Piper и управление приглушением.
-- `indicators` — короткие сигналы уведомлений о событиях SpeechGate/OpenClaw.
-- `speech_gate` — правила направленной речи, идентификационный файл и настройки
-  классификатора.
-- `audio.input` — частота дискретизации микрофона, каналы, размер чанка и устройство.
-- `audio.processing` — AEC, VAD, AGC, фильтр верхних частот и подавление шума.
-- `audio.buffer` — буферизация речевого сегмента перед STT.
-- `audio.stt` — модель GigaAM и параметры потока.
-- `events` — внутренние имена тем EventBus.
-
-По умолчанию Piper использует `.venv/bin/python3` Listener и модель
-`models/ru_RU-irina-medium.onnx`. В новом клоне следует выполнить одно из действий:
-
-- установить `speaker.enabled=false` для первого запуска; либо
-- установить `piper-tts`, поместить совместимую модель и её JSON-файл в `models/` для озвучки ответов.
-
-Основным источником шаблона SpeechGate является `config/speech_gate_patterns.json`.
-Обращения задаются в `speech_gate.assistant_names` в основном конфиге.
-В режиме `openclaw` дополнительно поддерживается автоопределение имени из `IDENTITY.md`.
-
-Когда `indicators.enabled=true`, Listener воспроизводит короткие сигналы в четырех
-случаях:
-
-- фраза отклонена SpeechGate;
-- получен ответ Codex или фраза передана в OpenClaw,
-- локальная голосовая команда обрабатывается внутри Listener;
-- поступила локальная команда остановки.
-
-Каждый из них можно переключать независимо с помощью `indicators.rejected`,
-`indicators.forwarded`, `indicators.local_handled` и `indicators.interrupted`.
-
-`indicators.ducking` может приглушать другие потоки PulseAudio/PipeWire во время
-воспроизведения каждого короткого сигнала. В отличие от собственного приглушения TTS
-Speaker, приглушение индикатора также приглушает любой воспроизводимый в данный момент
-поток Speaker, поэтому слышны локальные звуковые сигналы остановки/прерывания.
-
-## Диагностика производительности
-
-Listener имеет дополнительные структурированные журналы задержки. Включите их в
-`config/config.json`:
-
-```json
-"performance": {
-  "enabled": true,
-  "log_level": "info",
-  "include_text_preview": true,
-  "text_preview_chars": 80
-}
-```
-
-Затем запустите Listener и найдите компактные строки производительности:
+**«Диалоги Listener»** обновляются примерно раз в секунду и позволяют искать
+по прошлым разговорам, даже когда микрофон выключен. Голосовой сеанс отделён
+от текущего чата IDE. Для нового разговора перезапусти Listener.
 
 ```bash
-.venv/bin/python main.py 2>&1 | tee /tmp/listener-perf.log
-rg "perf\\.(input|stt|speech_gate|openclaw|speaker)" /tmp/listener-perf.log
-rg "stage=(speech_to_openclaw|tts_segment)" /tmp/listener-perf.log
+.venv/bin/python -m utils.dialogues --install
 ```
 
-Полезными первыми метриками являются `speech_to_openclaw_ms`, `stt_ms`,
-`speech_gate_ms`, `openclaw_send_ms`, `synth_ms` и `playback_start_delay_ms`. В качестве
-грубой цели следует избегать многосекундных пауз перед отправкой коротких локальных фраз
-в OpenClaw; при озвучке одного ответа приглушение не должно сниматься, а громкость —
-затухать между предложениями.
+Эта команда добавляет ярлык в меню Linux. Чтобы его убрать, удали созданный
+`listener-dialogues.desktop` по напечатанному пути. Если браузер не открылся,
+запусти просмотр с `--no-browser`. Ссылка содержит временный ключ доступа.
+[Где хранится история, как открыть её и что делать при сбое](docs/codex_RUS.md).
 
-Для тестирования задержки только ввода временно установите `speaker.enabled=false`.
-Чтобы изолировать STT/OpenClaw от стоимости классификатора SpeechGate, установите
-`speech_gate.mode="chatty"`. Для сравнения минимальной задержки VAD установите
-`audio.processing.vad.pipeline="webrtc"`.
+## Паузы и голосовые команды
 
-## Модели
+После сигнала детектора речи об окончании фразы Listener ждёт **800 мс**
+(`audio.buffer.post_roll_ms`). Если речь возобновится, вопрос останется целым.
+Увеличение интервала даёт больше времени на паузу и задерживает ответ.
+[Сравнить интервалы локально](docs/audio_RUS.md#проверка-пауз) можно без вызова Codex.
 
-Веса моделей намеренно не отслеживаются в git.
+В режиме `normal` после обращения открывается окно внимания на **10 секунд**.
+В это время SpeechGate пропускает продолжения разговора. Режимы и озвучка
+управляются раздельно. Команды с именем выполняются локально.
 
-Ожидаемые пути по умолчанию:
+| Скажи | Результат |
+| --- | --- |
+| «Кодекс, помолчи» | `mute` пропускает только обращения с именем в начале. |
+| «Кодекс, отключись» | `standby` блокирует обычные фразы. Микрофон остаётся активным для локальных команд. |
+| «Кодекс, говори» | Возврат в `normal`, в том числе из `standby`. |
+| «Кодекс, отключи озвучку» | Ответы остаются в истории. Отправка вопросов продолжается. |
+| «Кодекс, включи озвучку» | Возобновление голосовых ответов. |
+| «Кодекс, стоп» | Прерывание текущего запроса Codex, очистка очереди и остановка речи. |
 
-- `models/silero_vad_v6.jit`
-- `models/directed-ruElectra-small-fp16`
-- `models/gigaam-multilingual-v2`
-- `config/blacklist.txt`
-
-Скачать Silero VAD:
-
-```bash
-.venv/bin/python utils/silero_vad_model_downloader.py
-```
-
-Снимок GigaAM проверяется командой `.venv/bin/python -m utils.gigaam_model --check`.
-Другой каталог можно указать в `audio.stt.model_path`. Для Piper нужны
-`models/ru_RU-irina-medium.onnx` и соответствующий файл `.onnx.json`.
-Если голос ещё не установлен, временно установи `speaker.enabled=false`.
-
-## Настройка звука в Linux
-
-Список устройств:
-
-```bash
-.venv/bin/python utils/list_devices.py
-```
-
-Список источников мониторинга PipeWire/PulseAudio для loopback/AEC:
-
-```bash
-.venv/bin/python utils/list_devices.py --monitors
-```
-
-Рекомендуемые настройки AEC для Linux по умолчанию:
-
-```json
-{
-  "audio": {
-    "processing": {
-      "aec": {
-        "enabled": true,
-        "playback_source": "loopback",
-        "loopback_backend": "auto",
-        "loopback_source_name": "@DEFAULT_MONITOR@"
-      }
-    }
-  }
-}
-```
-
-Полезная диагностика:
-
-```bash
-.venv/bin/python utils/meter_fast.py --duration 10
-.venv/bin/python utils/AEC_meter.py --aec --pulse \
-  --mic-source @DEFAULT_SOURCE@ \
-  --loopback-source @DEFAULT_MONITOR@ \
-  --duration 30
-```
-
-Подробнее: [docs/audio_RUS.md](docs/audio_RUS.md).
-
-## Дополнительная интеграция с OpenClaw
-
-Включите переадресацию OpenClaw:
-
-```json
-{
-  "assistant": {"provider": "openclaw"},
-  "openclaw": {
-    "enabled": true,
-    "command": "openclaw",
-    "source_topic": "llm/accepted_phrase",
-    "session_key": "main"
-  }
-}
-```
-
-Установите входящие в комплект навыки OpenClaw:
-
-```bash
-OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
-mkdir -p "$OPENCLAW_WORKSPACE/skills"
-for skill in listener-control listener-speaker-off listener-tts-file; do
-  rm -rf "$OPENCLAW_WORKSPACE/skills/$skill"
-  cp -R "openclaw/skills/$skill" "$OPENCLAW_WORKSPACE/skills/"
-done
-```
-
-Добавьте локальные примечания Listener к OpenClaw `TOOLS.md`:
-
-```bash
-OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
-cat >> "$OPENCLAW_WORKSPACE/TOOLS.md" <<EOF
-
-### Listener
-- LISTENER_HOME=$(pwd)
-- Control URL: http://127.0.0.1:18790
-- Use: \$LISTENER_HOME/.venv/bin/python \$LISTENER_HOME/utils/listenerctl.py
-EOF
-```
-
-Запустите команду из корня репозитория Listener, чтобы `LISTENER_HOME` был записан как
-текущий путь проекта.
-
-Чтобы позволить OpenClaw управлять стилем нейронного TTS с ведущими эмодзи, один раз
-добавьте прилагаемый фрагмент подсказки к его инструкциям в рабочей области:
-
-```bash
-OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
-sed -n '1,$p' openclaw/prompts/listener-tts-style.md >> "$OPENCLAW_WORKSPACE/AGENTS.md"
-```
-
-Listener использует только разрешённый список: произвольные эмодзи никогда не
-становятся инструкциями модели. Ведущий эмодзи меняет стиль текущего ответа;
-завершающий эмодзи остается только для отображения.
-
-Listener автоматически обнаруживает имя помощника OpenClaw из рабочей области
-`IDENTITY.md` с помощью `Name:` или `Имя:`. Полное руководство:
-[docs/openclaw_RUS.md](docs/openclaw_RUS.md).
-
-## Speaker и вывод эмодзи
-
-При `assistant.provider="codex"` Speaker получает готовый текст из
-`llm/assistant_reply` и разбивает его на сегменты. Команда «Кодекс, стоп»
-отменяет текущий процесс CLI, очищает очередь и прерывает локальную речь.
-При `assistant.provider="openclaw"` Speaker слушает события шлюза.
-По умолчанию выбран Piper. Установку дополнительных голосов описывает
-[руководство по синтезу](docs/neural-tts_RUS.md).
-
-Нормализация русских числовых фрагментов общая для Piper, VoxCPM2 и CosyVoice3,
-включая резервный Piper и создание WAV нейронной моделью. Она включается параметром
-`speaker.tts.normalize_numbers=true`. Все три профиля включают `rutextnorm`.
-
-В режиме `speaker.file_render.backend="shared"` файлы создаёт уже загруженный
-нейронный движок. При одном Piper файловая озвучка недоступна. Чтобы сохранить Piper
-для ответов, выбери `"voxcpm2"` для файлов и установи профиль VoxCPM2. Первый запрос
-запустит отдельный процесс. Пример команды для проверки
-
-```bash
-.venv/bin/python utils/listenerctl.py tts-file render \
-  --text '😌 Спокойное сообщение для записи.' --filename calm-message --wait
-```
-
-Renderer использует ограниченную очередь, атомарно пишет внутрь
-`speaker.file_render.output_dir` и применяет тот же разрешённый список стилей по
-ведущему эмодзи, что и обычная озвучка. Чтобы модель OpenClaw вызывала этот путь,
-установите навык `listener-tts-file`. Подробности и маршруты API приведены в
-[docs/neural-tts_RUS.md](docs/neural-tts_RUS.md#создание-wav-без-второго-tts-процесса).
-
-В Linux Piper воспроизводит готовые WAV преимущественно через `paplay`. Постоянные
-нейронные TTS передают PCM в изолированный процесс `pacat` (или резервный `pw-cat`),
-не загружая PortAudio внутрь Listener. Один лёгкий проигрыватель используется для всех
-сегментов ответа OpenClaw; worker модели CosyVoice3/VoxCPM2 по-прежнему остаётся один.
-Prebuffer по умолчанию 150 мс применяется один раз на ответ и сглаживает короткие паузы
-генерации. `sounddevice` сохранён как явный legacy-бэкенд для платформ без этих команд.
-
-Для озвучки через Piper нужны
-
-- Среда Python с `piper` доступна через `speaker.piper.command`;
-- действующая модель голоса по адресу `speaker.piper.model`;
-- команда воспроизведения, такая как `/usr/bin/paplay`.
-
-Типичная форма конфигурации:
-
-```json
-{
-  "speaker": {
-    "enabled": true,
-    "tts_mode": "persistent",
-    "queue_size": 4,
-    "tts": {
-      "normalize_numbers": true
-    },
-    "piper": {
-      "command": "/home/re/src/Listener/.venv/bin/python3",
-      "model": "/path/to/voice.onnx",
-      "volume": 1.0
-    },
-    "playback": {
-      "backend": "auto",
-      "command": "/usr/bin/paplay",
-      "streaming_backend": "auto",
-      "prebuffer_ms": 150,
-      "latency_ms": 100,
-      "queue_ms": 2000,
-      "restart_attempts": 1,
-      "ducking": {
-        "enabled": true
-      }
-    }
-  }
-}
-```
-
-Когда OpenClaw передаёт длинный ответ, Listener ставит в очередь сегменты размером с
-предложение, а выбранный постоянный worker остаётся прогретым. Нейронный playback
-включает приглушение только после заполнения prebuffer, сохраняет один аудиопроцесс
-между сегментами и восстанавливает громкость после фактического слива последнего PCM.
-Падение проигрывателя может оборвать текущий сегмент, но не завершает Listener и не
-перезагружает TTS-модель.
-
-Эмодзи обрабатываются до того, как текст достигнет Piper. Listener удаляет эмодзи из
-произнесенного текста, при необходимости отправляет извлеченные символы отдельному
-HTTP-демону `emoji-display` и продолжает говорить, даже если демон недоступен. Сегменты,
-содержащие только эмодзи, можно отображать без создания
-пустого воспроизведения TTS.
-
-```json
-{
-  "speaker": {
-    "emoji_display": {
-      "enabled": false,
-      "url": "http://127.0.0.1:18791",
-      "send": "last",
-      "mode": "replace",
-      "hold_ms": 2200,
-      "clear_on_interrupt": true
-    }
-  }
-}
-```
-
-`speaker.emoji_display.send` может быть `last`, `first` или `none`; устаревшее значение
-`all` принимается как `last`. Listener никогда не ставит в очередь отображение символов:
-если текстовый сегмент содержит несколько эмодзи, отправляется только последний
-извлеченный эмодзи. Listener взаимодействует только со службой HTTP и сам не открывает
-последовательные/COM-порты.
-
-Быстрые проверки:
-
-```bash
-.venv/bin/python utils/listenerctl.py speaker status
-curl -s http://127.0.0.1:18790/speaker/status | jq
-```
-
-Если на этапе первоначальной настройки голосовые ответы не нужны, отключите их:
-
-```json
-{
-  "speaker": {
-    "enabled": false
-  }
-}
-```
-
-## Управление временем выполнения SpeechGate
-
-Когда `main.py` работает, режимы SpeechGate можно менять без перезапуска:
+Проверить [режим SpeechGate](docs/stt_RUS.md) и озвучку можно из терминала.
 
 ```bash
 .venv/bin/python utils/listenerctl.py status
-.venv/bin/python utils/listenerctl.py mute --reason "quiet mode"
-.venv/bin/python utils/listenerctl.py chatty --ttl 600
-.venv/bin/python utils/listenerctl.py standby --ttl 300
-.venv/bin/python utils/listenerctl.py normal
-.venv/bin/python utils/listenerctl.py speech_gate_reset --reason "recover voice"
 .venv/bin/python utils/listenerctl.py speaker status
-.venv/bin/python utils/listenerctl.py speaker off
-.venv/bin/python utils/listenerctl.py speaker on
+.venv/bin/python utils/listenerctl.py ready --json
 ```
 
-Строка состояния включает режим, временное/постоянное состояние, время истечения срока
-действия и режим восстановления.
+## Как устроен Listener
 
-Если из-за неудачного перебивания или прерывания собственный голос Listener или звуковые
-сигналы приглушены, запустите `speech_gate_reset`. Он принудительно возвращает
-`speech_gate` в `normal`, повторно включает `speaker`, прерывает зависшее
-воспроизведение и восстанавливает запомненные уровни громкости sink-input
-PulseAudio/PipeWire. В PipeWire он также нормализует настройки маршрута Speaker/Listener,
-хранящиеся в
-WirePlumber, что охватывает случаи, когда активный поток воспроизведения уже исчез.
+```text
+Микрофон → подавление эха и шума → WebRTC + Silero VAD → буфер речи
+         → GigaAM → llm/input_text → SpeechGate → llm/accepted_phrase
+         → Codex CLI → llm/assistant_reply → Speaker → Piper → динамики
+                     ↘ журнал CLI → Диалоги Listener
+```
 
-HTTP-примеры:
+- **Звук.** Для подавления эха Listener использует LiveKit и монитор
+  PipeWire/PulseAudio. Команда `.venv/bin/python utils/list_devices.py --monitors`
+  показывает источники. Для Windows есть [пример WASAPI](config/config.windows.example.json).
+- **Распознавание.** `audio.stt.device="auto"` выбирает CUDA при наличии.
+  Если видеопамяти не хватает, GigaAM повторяет попытку на CPU. Текущее
+  устройство и потери очереди видны в `components.stt`.
+- **Озвучка.** По умолчанию выбран Piper. Для нейронного синтеза и сохранения
+  WAV см. [VoxCPM2 и CosyVoice3](docs/neural-tts_RUS.md). При одном Piper
+  режим `speaker.file_render.backend="shared"` не создаёт WAV через API.
+- **Управление.** [Пользовательская служба systemd](docs/service_RUS.md)
+  запускает Listener из текущей копии. API слушает `127.0.0.1:18790`.
+  Смена режимов сохраняется локально в `state/runtime_state.json`.
+
+## Диагностика
+
+| Наблюдение | С чего начать |
+| --- | --- |
+| Нет распознанных фраз | Проверь `components.audio` и `components.stt` в `ready --json`. См. [микрофон и AEC](docs/audio_RUS.md). |
+| Вопрос есть, ответа нет | Проверь `components.codex_input.error` и `queue_depth`. См. [диагностику Codex](docs/codex_RUS.md#если-что-то-пошло-не-так). |
+| Ответ виден, но его не слышно | Проверь `speaker status`, модель Piper и устройство вывода. См. [настройки озвучки](docs/neural-tts_RUS.md#голосовые-ответы-codex-и-piper). |
+| После прерывания остался тихий звук | `.venv/bin/python utils/listenerctl.py speech_gate_reset` восстанавливает громкость, включает озвучку и возвращает `normal`. |
+
+Для замера задержек включи `performance.enabled` в конфигурации и перезапусти
+Listener. Установи `performance.include_text_preview=false`, чтобы исключить
+фрагменты текста из метрик. В журнале службы найди этапы обработки.
 
 ```bash
-curl -s http://127.0.0.1:18790/speech-gate/status | jq
-curl -s -X POST http://127.0.0.1:18790/speech-gate/mode \
-  -H 'Content-Type: application/json' \
-  -d '{"mode":"chatty","ttl_seconds":60,"source":"curl"}' | jq
-curl -s -X POST http://127.0.0.1:18790/speech-gate/reset \
-  -H 'Content-Type: application/json' \
-  -d '{"source":"curl","reason":"recover voice"}' | jq
-curl -s http://127.0.0.1:18790/speaker/status | jq
+journalctl --user -u listener.service -n 300 | grep -E 'perf\.(input|stt|speech_gate|speaker|summary)'
 ```
 
-Режимы:
+`queue_ms` показывает ожидание распознавания, `stt_ms` — время GigaAM.
+В `perf.speech_gate` видно решение фильтра. В `stage=tts_segment` смотри
+`synth_ms` и `playback_start_delay_ms`. Эти интервалы не включают ожидание
+ответа Codex. После замера отключи `performance.enabled` и перезапусти Listener.
 
-- `normal` — обычная направленная фильтрация речи.
-- `mute` - проходят только вызовы по имени помощника.
-- `chatty` — проходят все непустые фразы.
-- `standby` — все фразы заблокированы; требуется TTL.
-
-Listener также может локально обрабатывать небольшой набор команд голосового режима,
-до передачи текста ассистенту.
-
-- `Имя, помолчи` -> `mute`
-- `Имя, говори` -> `normal`
-- `Имя, отключись` -> `standby`
-- `Имя, включи озвучку` или `Имя, верни озвучку` -> голосовые ответы `on`
-- `Имя, отключи озвучку` или `Имя, выключи озвучку` -> голосовые ответы `off`
-- `Имя, стоп` останавливает запрос выбранного ассистента и воспроизведение.
-
-Эти локальные команды обрабатываются `SpeechGateAgent` и не пересылаются как обычный
-ввод в чат.
-
-Если встроенный Speaker включён, `Имя, стоп` и явные фразы перебивания также прерывают
-локальное воспроизведение TTS и очищают голосовые сегменты в очереди. OpenClaw может
-переключать голосовые ответы с помощью встроенного навыка: `speaker on`,
-`speaker off` и `speaker status`. Специальный навык `listener-speaker-off` также включен
-для узкого сценария «перестать говорить ответы вслух».
-
-## Устранение неполадок Speaker
-
-Самый полезный первый сигнал — `speaker status`:
-
-- `agent=running provider=codex` означает, что Speaker ждёт локальное событие с ответом Codex. Статус CLI доступен в `ready --json` в поле `components.codex_input`.
-- `agent=running gateway=connected` означает, что Listener подписан на шлюз OpenClaw;
-- `speaker=off` означает, что голосовые ответы отключены конфигурацией или управлением
-  во время выполнения;
-- `error=...` указывает на последнюю ошибку шлюза, Piper или воспроизведения;
-- `queue` и `current` показывают, поставлена ли речь в очередь или активно
-  воспроизводится.
-
-Для диагностики во время выполнения запустите Listener в режиме DEBUG и просмотрите
-журналы Speaker:
+## Проверка изменений
 
 ```bash
-.venv/bin/python main.py 2>&1 | tee /tmp/listener-speaker.log
-rg "SpeakerAgent: (connected|final event needs history check|history check produced|queued speech segment|speaking assistant reply|speech failed|interrupted|dropped)" /tmp/listener-speaker.log
-rg "EmojiDisplay|extracted .* emoji|emoji-only" /tmp/listener-speaker.log
+.venv/bin/python -m pip install -r requirements-test.txt
+.venv/bin/python -m pytest -q
 ```
 
-Это особенно полезно, когда последнее предложение видно в OpenClaw, но не было
-произнесено: цепочка журналов показывает, отсутствовал ли хвост в потоковой передаче
-шлюза, был ли он удален из очереди, прерван или произошел сбой в Piper/воспроизведении.
-
-Если другие приложения остаются тихими после прерывания, используйте endpoint
-восстановления:
-
-```bash
-.venv/bin/python utils/listenerctl.py speech_gate_reset --reason "recover ducking"
-```
-
-Для пользовательской службы тот же путь восстановления предоставляется как перезагрузка:
-
-```bash
-systemctl --user reload listener.service
-```
-
-Если сам Speaker звучит тихо, сначала проверьте `speaker.piper.volume`. Если WAV в
-норме, но прямая трансляция тихая, проверьте громкость потока PipeWire/PulseAudio и
-настройки маршрута; `speech_gate_reset` нормализует поток Speaker до 100 % и
-восстанавливает сохранённые базовые уровни приглушения.
-
-## Тесты
-
-```bash
-. .venv/bin/activate
-python -m pip install -r requirements-test.txt
-python -m pytest -q
-```
-
-Ожидаемый результат: пройден весь набор тестов.
-
-## Документация
-
-- [INSTALL_RUS.md](INSTALL_RUS.md) — новая установка и первый запуск.
-- [docs/audio_RUS.md](docs/audio_RUS.md) — обработка звука, VAD и AEC.
-- [docs/stt_RUS.md](docs/stt_RUS.md) — GigaAM Multilingual v2 STT и SpeechGate.
-- [docs/openclaw_RUS.md](docs/openclaw_RUS.md) — пересылка OpenClaw и навык управления.
-- [docs/neural-tts_RUS.md](docs/neural-tts_RUS.md) — инструкции по установке, размеру и стилю
-  VoxCPM2/CosyVoice3.
-- [docs/service_RUS.md](docs/service_RUS.md) — запуск Listener как службы `systemd --user`.
-- [docs/release_RUS.md](docs/release_RUS.md) — контрольный список выпуска.
-
-## Лицензия
-
-MIT. См. [LICENSE](LICENSE).
+[Проверки перед выпуском](docs/release_RUS.md) · [Лицензия MIT](LICENSE)

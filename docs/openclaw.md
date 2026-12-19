@@ -2,9 +2,12 @@
 
 [Русская версия](openclaw_RUS.md)
 
-Listener integrates with OpenClaw in several directions:
+This guide applies to `assistant.provider="openclaw"`.
+[Codex voice conversations](codex.md) and `local` mode work without this gateway.
 
-1. Accepted voice phrases are sent to OpenClaw through `openclaw gateway call chat.send`.
+1. Listener sends accepted phrases via `chat.send` over the gateway WebSocket
+   (`transport="gateway_ws"`). On failure it tries `openclaw gateway call chat.send`.
+   Setting `transport="cli"` selects the command line directly.
 2. OpenClaw can control Listener's SpeechGate mode through the bundled
    `listener-control` workspace skill and `utils/listenerctl.py`.
 3. Listener can voice OpenClaw replies locally through the integrated Speaker
@@ -29,6 +32,7 @@ Enable OpenClaw in `config/config.json`:
   "openclaw": {
     "enabled": true,
     "command": "openclaw",
+    "transport": "gateway_ws",
     "source_topic": "llm/accepted_phrase",
     "session_key": "main",
     "gateway_url": null,
@@ -42,9 +46,10 @@ On Windows with OpenClaw inside WSL, use
 
 ## Assistant Name / Identity
 
-The speech gate does not keep assistant names in
-`config/speech_gate_patterns.json`. Instead, Listener auto-discovers OpenClaw's
-workspace identity file:
+Check `speech_gate.assistant_names` in `config/config.json`. When switching
+providers, remove “Кодекс” and “Codex” from that list if no longer used.
+Listener ignores `assistant_names` in `speech_gate_patterns.json`. The OpenClaw
+provider also discovers `IDENTITY.md` using these environment variables and files.
 
 - `OPENCLAW_IDENTITY_FILE`
 - `OPENCLAW_WORKSPACE/IDENTITY.md`
@@ -78,6 +83,8 @@ Listener starts a local HTTP control API when `control.enabled=true`:
 ```text
 GET  /
 GET  /health
+GET  /ready
+POST /shutdown
 GET  /speech-gate/status
 POST /speech-gate/mode
 POST /speech-gate/reset
@@ -122,7 +129,7 @@ Supported modes:
 - `normal` - regular directed-speech filtering.
 - `mute` - only direct assistant-name calls pass.
 - `chatty` - all non-empty phrases pass.
-- `standby` - all phrases are blocked; TTL is required.
+- `standby` blocks ordinary phrases while keeping local controls active. CLI and HTTP changes require a TTL.
 
 `chatty` and other temporary modes are evaluated by STT segment start time, so a
 phrase that started inside a TTL window still uses that mode even if GigaAM
@@ -229,15 +236,23 @@ OpenClaw but not spoken locally.
 
 ## Install the OpenClaw Skill
 
-From the Listener repository:
+Run this from the Listener repository root for a first install. Existing
+skill directories are skipped. To upgrade, compare local changes and back
+up the installed versions before replacing them.
 
 ```bash
-OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
-mkdir -p "$OPENCLAW_WORKSPACE/skills"
-for skill in listener-control listener-speaker-off listener-tts-file; do
-  rm -rf "$OPENCLAW_WORKSPACE/skills/$skill"
-  cp -R "openclaw/skills/$skill" "$OPENCLAW_WORKSPACE/skills/"
-done
+(
+  set -e
+  OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
+  test -d "$OPENCLAW_WORKSPACE"
+  mkdir -p "$OPENCLAW_WORKSPACE/skills"
+  for skill in listener-control listener-speaker-off listener-tts-file; do
+    target="$OPENCLAW_WORKSPACE/skills/$skill"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      cp -R "openclaw/skills/$skill" "$target"
+    fi
+  done
+)
 ```
 
 Add local path notes to OpenClaw `TOOLS.md`:

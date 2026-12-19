@@ -12,6 +12,32 @@ default remains Piper.
 This is an optional installation. Complete the base setup in
 [`INSTALL.md`](../INSTALL.md) first.
 
+## Codex replies and Piper
+
+With `assistant.provider="codex"`, Speaker receives the final answer on
+`llm/assistant_reply` and splits it into speech segments. Playback begins
+after Codex completes the reply. This works without an OpenClaw gateway.
+With `openclaw`, Speaker can play sentences as gateway events arrive.
+
+Piper uses `.venv/bin/python3`, the `piper-tts` package, a voice at
+`models/ru_RU-irina-medium.onnx` and its `ru_RU-irina-medium.onnx.json`
+sidecar. Set `speaker.piper.model` to choose another voice. Check
+`speaker.piper.volume` (0.7 in the repository) and `speaker.playback.command`
+(`/usr/bin/paplay` on Linux).
+
+```bash
+.venv/bin/python utils/listenerctl.py speaker status --json
+.venv/bin/python utils/listenerctl.py speaker off
+.venv/bin/python utils/listenerctl.py speaker on
+```
+
+`speaker off` disables spoken replies. Accepted requests still go to Codex
+and replies remain in [history](codex.md). Audio [indicators](stt.md#audible-indicators)
+and `speaker.emoji_display` have separate controls. If you have no external
+display, set `speaker.emoji_display.enabled=false`. By default Listener sends
+the last emoji from a segment to `http://127.0.0.1:18791`. The `send` setting
+accepts `last`, `first` and `none`. Speech continues if the display is offline.
+
 ## Recommended environment layout
 
 Use Piper for local replies. For WAV output through the API choose
@@ -371,11 +397,11 @@ the result, and shuts the worker down afterward:
   --log-level INFO say '😔 Иногда тишина остаётся единственной собеседницей.'
 ```
 
-Run Listener normally only after that succeeds:
+After the check, run `.venv/bin/python main.py` if Listener is stopped.
+Request the detailed status from a second terminal.
 
 ```bash
-.venv/bin/python main.py
-.venv/bin/python utils/listenerctl.py speaker status
+.venv/bin/python utils/listenerctl.py speaker status --json
 ```
 
 The Speaker status exposes the selected backend, worker PID, startup/generation
@@ -394,7 +420,7 @@ needed. PortAudio therefore does not run inside the Listener process for normal
 neural playback. Killing or crashing the audio child cannot terminate Listener
 or the persistent model worker.
 
-The player is scoped to an OpenClaw `run_id`, not an individual sentence. It
+The player spans one reply (`run_id`) from Codex or OpenClaw. It
 collects the initial prebuffer once, remains open between queued segments, and
 drains only after Speaker processes the run-finished marker. Ducking begins
 immediately before the child starts and is restored after its stdin and server
@@ -488,8 +514,8 @@ forbids starting either isolated model environment directly.
 
 ## Emoji-to-style instructions
 
-OpenClaw can request speaking style by putting one allowlisted emoji at the
-start of a sentence. Listener removes all emoji from spoken text and sends a
+A leading allowlisted emoji in a Codex or OpenClaw reply can set the
+speaking style. Listener removes all emoji from spoken text and sends a
 fixed, model-neutral instruction for the leading allowlisted emoji. Arbitrary
 assistant text is never promoted to an instruction.
 
@@ -547,7 +573,7 @@ used for new deployments.
 
 With `leading_emoji_only=true`, a trailing emoji is display-only. With
 `inherit_within_run=true`, a leading emoji styles following sentences in the
-same OpenClaw `runId`, then the state is discarded at finalization, error,
+same reply, then the state is discarded at finalization, error,
 abort or barge-in. This matters for streaming: a trailing emoji arrives after
 the sentence may already have entered the TTS queue.
 

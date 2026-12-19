@@ -63,41 +63,33 @@ The `confidence` field measures voice activity. STT and LLM events contain no PC
 
 ## Directed-Speech Gating
 
-Before sending the recognized speech to the LLM, a two-stage gate is triggered
-`llm.speech_gate.SpeechDirectionGate`:
+The [speech buffer](audio.md#testing-pauses) sets phrase boundaries before
+recognition. SpeechGate reads completed text from `llm/input_text`. The agent
+handles name-prefixed local commands first, then applies the selected mode.
 
-* **Rules and scoring.** The gate looks for names from `speech_gate.assistant_names` and address markers including command verbs,
-interrogative and modal words, polite formulas. Markers are read once
-when starting from a `speech_gate.patterns_file` file (e.g.,
-`config/speech_gate_patterns.json`), in its absence are used
-inline lists from the configuration. If the rule score reaches
-`speech_gate.rules_threshold` (0.7 default), the request is considered
-addressed and skipped without ML-check.
-* **ML classifier.** For uncertain utterances, the model
-`models/directed-ruElectra-small-fp16` (parameters and device are set in
-`speech_gate.model`). The final score is calculated as
-`0.6 * ml + 0.4 * rules`, and below `speech_gate.final_threshold`
-(0.5) the phrase is discarded with diagnostics in the logs in DEBUG mode.
+| Mode | Phrases published to `llm/accepted_phrase` |
+| --- | --- |
+| `normal` | Directed speech with or without a name, plus follow-ups during the attention window. |
+| `mute` | Only phrases starting with a configured assistant name. |
+| `chatty` | All nonempty phrases that pass the transcript filter. |
+| `standby` | Blocks ordinary phrases. Local commands such as “Кодекс, говори” still work. |
 
-After a phrase passes the gate, "attention mode" is enabled for several seconds
-(`speech_gate.attention_window_seconds`), allowing subsequent utterances through
-without filtering. If a phrase ends with a continuation marker
-(`speech_gate.continuation_patterns`, for example, "and more", "as well as"), window
-renews on `speech_gate.attention_extension_seconds`.
+In `normal` mode, outside the attention window, the gate applies these checks.
 
-### Gate Operating Modes
+1. An assistant name scores 1.0. Otherwise, command verbs, question words,
+   modal markers and polite phrases contribute to the rules score. A score of
+   at least 0.7 (`rules_threshold`) passes immediately.
+2. Other phrases need both a classifier probability of at least 0.7
+   (`model.threshold`) and a score of `0.6 × ml + 0.4 × rules` of at least
+   0.5 (`final_threshold`). The classifier retries on CPU after CUDA memory
+   exhaustion. If unavailable, the gate compares the rules score alone with
+   `final_threshold`.
+3. A phrase accepted by these checks opens a 10-second attention window.
+   Follow-ups inside the window pass immediately. A continuation marker at the
+   end of a phrase adds five seconds. Changing modes clears the window.
 
-Modes (`standby/mute/normal/chatty`) can be switched externally. Purpose:
-
-- **normal** — standard mode. Rules are triggered, if necessary
-the ML classifier is invoked; a successful request enables
-  «attention mode».
-- **standby** — standby mode: the gate blocks all utterances regardless of
-rules and ML.
-- **mute** — quiet mode: only phrases beginning with the assistant's name pass,
-and all other utterances are blocked.
-- **chatty** — chatty mode: utterances pass without filtering; the gate
-is actually always open.
+`speech_gate.enable=false` bypasses mode and score filtering. To prevent
+forwarding, select `assistant.provider=local`. See the [Codex guide](codex.md).
 
 ### Runtime Mode Switching
 
@@ -143,44 +135,34 @@ The same control API also provides runtime management of the built-in Speaker:
 .venv/bin/python utils/listenerctl.py speaker on
 ```
 
-The `speech-gate reset` command is needed as a recovery button: it returns
-`speech_gate` in `normal`, re-enables `speaker` and force
-restores all remembered ducking volumes if Listener's voice or beeps remain
-quiet after barge-in or interrupted generation.
-
-OpenClaw integration v1 is implemented as a workspace skill:
+`speech-gate reset` restores `normal`, enables spoken replies and recovers
+volume after an interruption. To check the default local API over HTTP,
+use the following endpoints.
 
 ```bash
-mkdir -p "$(openclaw config get agents.defaults.workspace)/skills"
-cp -R openclaw/skills/listener-control \
-  "$(openclaw config get agents.defaults.workspace)/skills/"
+curl -s http://127.0.0.1:18790/ready | jq
+curl -s http://127.0.0.1:18790/speech-gate/status | jq
+curl -s http://127.0.0.1:18790/speaker/status | jq
 ```
 
-In OpenClaw `TOOLS.md`, it is convenient to add a local note:
-
-```markdown
-### Listener
-- LISTENER_HOME=<path-to-Listener>
-- Control URL: http://127.0.0.1:18790
-- Use: $LISTENER_HOME/.venv/bin/python $LISTENER_HOME/utils/listenerctl.py
-```
+For workspace skills, see the [OpenClaw guide](openclaw.md).
 
 ### `speech_gate` Setup
 
 `speech_gate` section keys in `config/config.json` and their purpose:
 
-| Key | Purpose | Default |
+| Key | Purpose | In `config/config.json` |
 |------|----------|--------------|
 | `enable` | Enables or disables the gate. When `false`, utterances pass without rule or ML checks and attention mode is unused. | `true` |
 | `rules_threshold` | Rule threshold. If the score from dictionaries (name, verbs, and markers) exceeds it, the phrase is treated as directed speech without running ML. | `0.7` |
 | `final_threshold` | Final threshold after combining rules and ML (`0.6 * ml + 0.4 * rules`). Utterances below it are ignored. | `0.5` |
-| `attention_window_seconds` | Duration of attention mode after a successful directed utterance; subsequent utterances pass without filtering. | `8.0` |
-| `attention_extension_seconds` | The attention window is extended by how many seconds when continuation markers are detected ("and more", "as well as", etc.). | `3.0` |
+| `attention_window_seconds` | Duration of attention mode after a successful directed utterance; subsequent utterances pass without filtering. | `10.0` |
+| `attention_extension_seconds` | The attention window is extended by how many seconds when continuation markers are detected ("and more", "as well as", etc.). | `5.0` |
 | `patterns_file` | Path to JSON token lists (`command_verbs`, `continuation_patterns`, etc.). Relative paths are resolved from the project root. `assistant_names` in this file is ignored. | `"config/speech_gate_patterns.json"` |
 | `assistant_names` | Assistant names in the main configuration. | `["Кодекс", "Codex"]` |
 | `identity_file` | Explicit identity file path. For OpenClaw, `null` or `"auto"` enables discovery through `OPENCLAW_IDENTITY_FILE`, `OPENCLAW_WORKSPACE`, `OPENCLAW_STATE_DIR`, `OPENCLAW_CONFIG_PATH`, `~/.openclaw/openclaw.json`, and `~/.openclaw-*` profile directories. Explicit relative paths are resolved from the Listener root. | `null` |
 | `model.path` | `directed-ruElectra-small-fp16` model directory for speech direction classifier. | `"models/directed-ruElectra-small-fp16"` |
-| `model.device` | Classifier inference device (`cpu`, `cuda`, `cuda:0`, etc.). | `"cpu"` |
+| `model.device` | Classifier inference device (`cpu`, `cuda`, `cuda:0`, etc.). | `"cuda"` |
 | `model.threshold` | The probability threshold for the model response (before mixing with the rule). | `0.7` |
 | `model.max_length` | The maximum length of the input text tokenization for the classifier. | `64` |
 
@@ -189,7 +171,7 @@ In OpenClaw `TOOLS.md`, it is convenient to add a local note:
 Listener can play short notification tones for key voice-path transitions. The
 configuration is stored in the `indicators` section of `config/config.json`.
 
-| Key | Purpose | Default |
+| Key | Purpose | In `config/config.json` |
 |------|----------|--------------|
 | `enabled` | Turns on/off the audible indicators. | `true` |
 | `backend` | `auto`, `pacat`, `pwcat`, `sounddevice`, `winsound`, or `none`. Linux `auto` prefers crash-isolated `pacat`; Windows prefers `winsound`. | `"auto"` |
@@ -198,21 +180,16 @@ configuration is stored in the `indicators` section of `config/config.json`.
 | `timeout_s` | Maximum time allowed for one indicator process. | `5.0` |
 | `output_device_index` | Output audio-device index for signals. `null` uses the default system device. | `null` |
 | `sample_rate` | Sampling frequency of synthesized signals. | `24000` |
-| `volume` | The signal volume is in the range `0.0..1.0`. | `0.18` |
+| `volume` | The signal volume is in the range `0.0..1.0`. | `0.5` |
 | `queue_maxsize` | Maximum signals in the playback queue. In case of overflow, new signals are discarded. | `8` |
-| `rejected` | Play a signal when a phrase is rejected by SpeechGate. | `true` |
+| `rejected` | Play a signal when a phrase is rejected by SpeechGate. | `false` |
 | `forwarded` | Play a tone on a Codex reply or successful OpenClaw submission. | `true` |
 | `local_handled` | Play a tone when Listener handles a local control command. | `true` |
 | `interrupted` | Play a signal when a reply is interrupted. | `true` |
 
-By default, there are four different short beeps:
-
-1. the phrase was rejected by SpeechGate.
-2. Codex replied or submission to OpenClaw succeeded,
-3. service voice command (`mute`, `normal`, `standby`) processed inside Listener;
-4. a local command interrupted the reply.
-
-You can turn off the signal types individually, for example:
+The shipped configuration disables the rejection tone. The `forwarded` tone
+plays when Codex replies or when submission to OpenClaw succeeds. This
+example also disables the local command tone.
 
 ```json
 {
@@ -287,30 +264,22 @@ If the configured file is missing or unreadable, Listener logs a warning and the
 continues using only inline patterns from
 `config/config.json` and the name from the identity file.
 
-Local mode-control and stop commands are accepted only in the form
-`<assistant name> + command`: the name must begin the recognized phrase, for example
-`Марина, помолчи`, `Марина, говори`, `Марина, включи озвучку`,
-`Марина, отключи озвучку`, or `Марина, стоп`. Words such as `включи` or `говори`
-without a name at the beginning do not switch the mode.
+### Local voice commands
 
-The same rule applies to `mute`: the gate passes only phrases that begin with the
-assistant's name. An occurrence in the middle of an utterance is insufficient.
+Start with a name in `speech_gate.assistant_names`. “Кодекс, помолчи” selects
+`mute`, “Кодекс, говори” restores `normal`, and “Кодекс, отключись” enters
+`standby` without a timer. “Кодекс, отключи озвучку” turns spoken replies off
+and “Кодекс, включи озвучку” turns them back on. These commands stay in
+Listener. Capture and recognition continue during `standby`.
 
-There is a separate exception for the local voice command `Марина, отключись`:
-the internal `SpeechGateAgent` can switch Listener to `standby` without a TTL,
-because this command is handled locally before being sent to OpenClaw. Quit
-this state with, for example, `Марина, говори` or the manual command
-`listenerctl.py normal`.
+“Кодекс, стоп” interrupts the current request and playback. Phrases starting
+with a name and a `local_barge_in_commands` prefix, such as “Кодекс, точнее,
+сравни только цены”, contain a new request. If the gate accepts one, Listener
+cancels the current Codex turn, clears the queue and sends the correction.
+OpenClaw uses `sessions.steer` with `chat.send` as a fallback.
 
-`local_barge_in_commands` describes explicit interrupt phrases. They also require a name
-at the beginning: `Марина, нет, я имел в виду...`, `Марина, точнее...`.
-Ordinary inquiries like `Марина, какая погода?` are not sent via
-`sessions.steer` and go to OpenClaw with the usual `chat.send`.
-
-`command_verbs` should only be used for normal user tasks
-like `покажи`, `найди`, `объясни`, `напомни`. Listener control phrases like
-`замолчи`, `слушай`, `стоп`, and `остановись` should remain only in
-`local_*_commands`, so that they are not duplicated in the general rules.
+Keep ordinary task verbs in `command_verbs` and Listener controls in
+`local_*_commands`.
 
 ## Transcript filter
 
