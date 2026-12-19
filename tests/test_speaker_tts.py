@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -92,6 +94,18 @@ class SpeechUnitTests(unittest.TestCase):
         self.assertNotIn("--normalize-numbers", command)
         self.assertIsNotNone(engine.primary.client.text_normalizer)
         self.assertIsNotNone(engine.fallback.text_normalizer)
+
+    def test_factory_uses_listener_python_for_neural_workers_by_default(self):
+        from speaker.config import SpeakerConfig
+        from speaker.neural_tts import FallbackSpeechEngine
+
+        for backend in ("voxcpm2", "cosyvoice3"):
+            config = SpeakerConfig().merge_dict({"tts": {"backend": backend}})
+
+            engine = create_speech_engine(config)
+
+            self.assertIsInstance(engine, FallbackSpeechEngine)
+            self.assertEqual(engine.primary.client.command[0], sys.executable)
 
     def setUp(self):
         self._ducking_state_dir = TemporaryDirectory()
@@ -343,20 +357,18 @@ class SpeechUnitTests(unittest.TestCase):
         )
 
     def test_parse_sink_input_volumes_excludes_listener_sounddevice_stream(self):
-        payload = [
-            {
-                "index": 47076,
-                "volume": {
-                    "mono": {"value": 22938},
-                },
-                "properties": {
-                    "application.name": "PipeWire ALSA [python3.12]",
-                    "media.name": "ALSA Playback",
-                },
-            }
-        ]
-
-        self.assertEqual(parse_sink_input_volumes(payload, exclude_speaker=True), [])
+        for name in ("python", "python3.12", "python3.14"):
+            with self.subTest(name=name):
+                properties = {"application.name": f"PipeWire ALSA [{name}]",
+                              "media.name": "ALSA Playback"}
+                payload = [
+                    {"index": i, "volume": {"mono": {"value": 22938}},
+                     "properties": dict(properties, **{"application.process.id": pid})}
+                    for i, pid in enumerate((str(os.getpid()), os.getpid() + 1, None), 1)
+                ]
+                snapshot = parse_sink_input_volumes(payload, exclude_speaker=True)
+                self.assertEqual([item.sink_input_id for item in snapshot], [2, 3])
+                self.assertEqual(snapshot[0].volumes, [22938])
 
     def test_nested_ducking_restores_original_volume(self):
         class DuckerConfig:
@@ -768,15 +780,15 @@ class SpeechUnitTests(unittest.TestCase):
     def test_normalize_active_listener_output_streams_sync_sets_listener_stream_to_full_volume(self):
         payload = [
             {
-                "index": 47076,
-                "volume": {
-                    "mono": {"value": 22938},
-                },
+                "index": index,
+                "volume": {"mono": {"value": 22938}},
                 "properties": {
-                    "application.name": "PipeWire ALSA [python3.12]",
+                    "application.name": f"PipeWire ALSA [{Path(sys.executable).name}]",
                     "media.name": "ALSA Playback",
+                    "application.process.id": str(pid),
                 },
             }
+            for index, pid in [(47076, os.getpid()), (47077, os.getpid() + 1)]
         ]
         pactl_calls: list[tuple[str, ...]] = []
         metadata_calls: list[tuple[str, ...]] = []
@@ -801,14 +813,7 @@ class SpeechUnitTests(unittest.TestCase):
             [("set-sink-input-volume", "47076", "65536")],
         )
         self.assertTrue(metadata_calls)
-        self.assertTrue(
-            any(
-                call[1].startswith(
-                    "restore.stream.Output/Audio.application.name:PipeWire ALSA [python"
-                )
-                for call in metadata_calls
-            )
-        )
+        self.assertTrue(all(call[1].endswith("application.id:speaker") for call in metadata_calls))
 
 
 if __name__ == "__main__":

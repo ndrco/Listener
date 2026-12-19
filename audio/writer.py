@@ -61,7 +61,7 @@ class BufferedSpeechWriter:
         max_silence_ms: float = 1000.0,
         max_segment_duration_ms: float = 30_000.0,
         max_segment_bytes: int = 5 * 1024 * 1024,
-        queue_maxsize: int = 0,
+        queue_maxsize: int = 8,
         bus: EventBus | None = None,
     ) -> None:
         self._bus = bus or default_bus
@@ -71,7 +71,7 @@ class BufferedSpeechWriter:
         self._max_segment_duration_ms = float(max(max_segment_duration_ms, 0.0))
         self._max_segment_bytes = int(max(max_segment_bytes, 0))
         self._queue: "asyncio.Queue[SpeechSegment]" = asyncio.Queue(
-            maxsize=queue_maxsize
+            maxsize=queue_maxsize if queue_maxsize > 0 else 8
         )
 
         self._pre_buffer: "Deque[ProcessedAudioFrame]" = deque()
@@ -93,6 +93,7 @@ class BufferedSpeechWriter:
 
         self._voice_active: bool = False
 
+        self.dropped_segments = 0
         self._segments_emitted: int = 0
         self._segment_id: str | None = None
 
@@ -291,6 +292,11 @@ class BufferedSpeechWriter:
         if max_bytes_reached or max_duration_reached:
             reason = "max-bytes" if max_bytes_reached else "max-duration"
             await self._finalise_segment(reason=reason)
+            # Continuing speech does not generate another VAD rising edge.
+            # Start on the next voiced frame without repeating the old tail.
+            self._voice_active = False
+            self._pre_buffer.clear()
+            self._pre_buffer_duration_ms = 0.0
             return
 
         if self._pending_stop and self._silence_started_ts is not None:
@@ -354,7 +360,16 @@ class BufferedSpeechWriter:
             self._reset_segment()
             return
 
-        await self._queue.put(segment)
+        # The bus processes handlers sequentially. Waiting for a full queue
+        # would stall all other events, including stop and microphone updates.
+        if self._queue.full():
+            dropped = self._queue.get_nowait()
+            self._queue.task_done()
+            self.dropped_segments += 1
+            log.warning("STT backlog: discarded oldest segment %s", dropped.segment_id)
+            perf.emit("input", "segment_dropped", segment_id=dropped.segment_id)
+        metadata["queued_ns"] = perf.now_ns()
+        self._queue.put_nowait(segment)
         self._segments_emitted += 1
 
         perf.emit(

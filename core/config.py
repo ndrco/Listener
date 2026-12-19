@@ -2,8 +2,11 @@
 from dataclasses import dataclass, field, is_dataclass
 from pathlib import Path
 import json
+import logging
+import math
 from typing import Any
 
+from core.gigaam_snapshot import DEFAULT_MODEL_PATH
 from speaker.config import SpeakerConfig
 
 
@@ -77,6 +80,7 @@ class AudioEventTopics:
 class LlmEventTopics:
     input_text: str = "llm/input_text"
     accepted_phrase: str = "llm/accepted_phrase"
+    assistant_reply: str = "llm/assistant_reply"
 
 
 @dataclass
@@ -95,6 +99,25 @@ class EventsCfg:
     llm: LlmEventTopics = field(default_factory=LlmEventTopics)
     app: AppEventTopics = field(default_factory=AppEventTopics)
     system: SystemEventTopics = field(default_factory=SystemEventTopics)
+
+
+@dataclass
+class AssistantCfg:
+    # Preserve the routing of existing configs that predate provider selection.
+    provider: str = "openclaw"
+    codex_command: str = "codex"
+    timeout_s: float = 120.0
+
+    @classmethod
+    def parse(cls, values: dict[str, Any]) -> "AssistantCfg":
+        provider = str(values.get("provider", cls.provider)).strip().lower()
+        if provider not in {"codex", "local", "openclaw"}:
+            raise ValueError("assistant.provider must be codex, local or openclaw")
+        command = str(values.get("codex_command") or cls.codex_command).strip()
+        timeout = float(values.get("timeout_s", cls.timeout_s))
+        if not command or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Set assistant.codex_command and a positive assistant.timeout_s")
+        return cls(provider, command, timeout)
 
 
 @dataclass
@@ -284,7 +307,7 @@ class AudioBufferCfg:
     max_silence_ms: float = 1000.0
     max_segment_duration_ms: float = 30_000.0
     max_segment_bytes: int = 5 * 1024 * 1024
-    queue_maxsize: int = 0
+    queue_maxsize: int = 8
 
 
 @dataclass
@@ -317,46 +340,19 @@ class AudioEmotionCfg:
 
 
 @dataclass
-class WhisperSttCfg:
-    """Whisper STT settings."""
+class SttCfg:
+    """GigaAM Multilingual v2 streaming settings."""
 
     enabled: bool = False
-    model: str = "small"
-    device: str | None = None
-    compute_type: str | None = None
-    download_root: str | None = None
+    model_path: str = DEFAULT_MODEL_PATH
+    device: str = "auto"
+    language: str = "ru"
+    future_context_ms: int = 640
+    local_files_only: bool = True
     blacklist_path: str | None = "config/blacklist.txt"
-    local_files_only: bool = False
-    cpu_threads: int | None = None
-    num_workers: int | None = None
-    language: str | None = None
-    task: str = "transcribe"
-    beam_size: int | None = None
-    best_of: int | None = None
-    patience: float | None = None
-    temperature: float | tuple[float, ...] | None = 0.0
-    temperature_increment_on_fallback: float | None = None
-    initial_prompt: str | None = None
-    condition_on_previous_text: bool = False
-    compression_ratio_threshold: float | None = None
-    logprob_threshold: float | None = None
-    no_speech_threshold: float | None = None
-    length_penalty: float | None = None
-    max_initial_timestamp: float | None = None
-    suppress_tokens: str | None = None
-    suppress_blank: bool = True
-    prompt_reset_on_temperature: bool = False
-    vad_filter: bool = False
-    vad_parameters: dict[str, float] | None = None
-    word_timestamps: bool = False
-    without_timestamps: bool = True
-    sample_rate: int = 16_000
     partial_topic: str = "audio/stt/partial"
     final_topic: str = "audio/stt/final"
-    min_confidence: float = 0.35
-    stability_timeout_s: float = 1.2
     queue_wait_s: float = 0.2
-    enable_punctuation: bool = True
 
 
 @dataclass
@@ -392,7 +388,7 @@ class AudioCfg:
     playback: AudioPlaybackCfg = field(default_factory=AudioPlaybackCfg)
     processing: AudioProcessingCfg = field(default_factory=AudioProcessingCfg)
     buffer: AudioBufferCfg = field(default_factory=AudioBufferCfg)
-    stt: WhisperSttCfg = field(default_factory=WhisperSttCfg)
+    stt: SttCfg = field(default_factory=SttCfg)
     emotion: AudioEmotionCfg = field(default_factory=AudioEmotionCfg)
 
 
@@ -404,6 +400,7 @@ class Config:
         root = Path(__file__).resolve().parents[1]
         self.paths = Paths(root=root)
         self.performance = PerformanceCfg()
+        self.assistant = AssistantCfg()
         self.openclaw = OpenClawInputCfg()
         self.indicators = SoundIndicatorsCfg()
         self.control = ControlCfg()
@@ -411,7 +408,7 @@ class Config:
         self.events = EventsCfg()
         self.speech_gate = SpeechGateCfg()
         self.audio = AudioCfg()
-        self.speaker = SpeakerConfig.from_openclaw_defaults()
+        self.speaker = SpeakerConfig()
         self.apply_event_topic_defaults()
 
     def apply_event_topic_defaults(self) -> None:
@@ -440,6 +437,8 @@ def load(path: str | None = None) -> None:
 
         # preview_width
         cfg.preview_width = int(data.get("preview_width", 960))
+        cfg.assistant = AssistantCfg.parse(_as_dict(data.get("assistant")))
+        cfg.openclaw = OpenClawInputCfg()
         # openclaw
         openclaw_section = _as_dict(data.get("openclaw"))
         if openclaw_section:
@@ -513,7 +512,12 @@ def load(path: str | None = None) -> None:
                     preview_chars = perf_cfg.text_preview_chars
                 perf_cfg.text_preview_chars = max(0, preview_chars)
 
-        # speaker
+        # Do not read another provider's credentials for local or Codex runs.
+        if cfg.assistant.provider == "openclaw":
+            cfg.speaker = SpeakerConfig.from_openclaw_defaults()
+        else:
+            cfg.openclaw.enabled = False
+            cfg.speaker = SpeakerConfig()
         speaker_section = _as_dict(data.get("speaker"))
         if speaker_section:
             cfg.speaker = cfg.speaker.merge_dict(speaker_section)
@@ -525,7 +529,7 @@ def load(path: str | None = None) -> None:
             speaker_gateway_defaults["url"] = cfg.openclaw.gateway_url
         if "token" not in speaker_gateway_section and cfg.openclaw.gateway_token:
             speaker_gateway_defaults["token"] = cfg.openclaw.gateway_token
-        if speaker_gateway_defaults:
+        if cfg.assistant.provider == "openclaw" and speaker_gateway_defaults:
             cfg.speaker = cfg.speaker.merge_dict({"gateway": speaker_gateway_defaults})
 
         # sound indicators
@@ -765,7 +769,7 @@ def load(path: str | None = None) -> None:
                 return list(current)
 
             sg_cfg.assistant_names = _clean_str_list(
-                speech_gate_section.get("assistant_names", sg_cfg.assistant_names),
+                speech_gate_section.get("assistant_names", []),
                 sg_cfg.assistant_names,
             )
             sg_cfg.command_verbs = _clean_str_list(
@@ -1239,14 +1243,11 @@ def load(path: str | None = None) -> None:
                 buffer_cfg.max_segment_bytes,
             ),
         )
-        buffer_cfg.queue_maxsize = max(
-            0,
-            _as_int(buffer_section.get("queue_maxsize", buffer_cfg.queue_maxsize), buffer_cfg.queue_maxsize),
-        )
+        queue_size = _as_int(buffer_section.get("queue_maxsize"), buffer_cfg.queue_maxsize)
+        buffer_cfg.queue_maxsize = queue_size if queue_size > 0 else AudioBufferCfg.queue_maxsize
 
         stt_section = _as_dict(a.get("stt"))
         stt_cfg = cfg.audio.stt
-        stt_cfg.enabled = bool(stt_section.get("enabled", stt_cfg.enabled))
 
         def _clean_required_string(value: object, current: str) -> str:
             if value in (None, ""):
@@ -1266,23 +1267,6 @@ def load(path: str | None = None) -> None:
                 return current
             return text or None
 
-        def _parse_optional_positive_int(value: object, current: int | None) -> int | None:
-            if value in (None, ""):
-                return None
-            try:
-                parsed = int(value)
-            except (TypeError, ValueError):
-                return current
-            return parsed if parsed > 0 else (current if current and current > 0 else None)
-
-        def _parse_optional_float(value: object, current: float | None) -> float | None:
-            if value in (None, ""):
-                return None
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                return current
-
         def _parse_bool(value: object, current: bool) -> bool:
             if isinstance(value, str):
                 lowered = value.strip().lower()
@@ -1295,160 +1279,27 @@ def load(path: str | None = None) -> None:
                 return current
             return bool(value)
 
-        def _parse_temperature(value: object, current: float | tuple[float, ...] | None):
-            if value is None:
-                return None
-            if value == "":
-                return None if current is None else current
-            if isinstance(value, (list, tuple)):
-                cleaned: list[float] = []
-                for item in value:
-                    try:
-                        cleaned.append(float(item))
-                    except (TypeError, ValueError):
-                        continue
-                return tuple(cleaned)
-            if isinstance(value, str) and "," in value:
-                parts = [part.strip() for part in value.split(",") if part.strip()]
-                cleaned = []
-                for part in parts:
-                    try:
-                        cleaned.append(float(part))
-                    except ValueError:
-                        continue
-                if cleaned:
-                    return tuple(cleaned)
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                return current
-
-        stt_model_value = _clean_required_string(
-            stt_section.get("model", stt_cfg.model),
-            stt_cfg.model,
-        )
-        stt_model_path = _resolve_project_path(stt_model_value, root)
-        if stt_model_path is not None and Path(stt_model_path).exists():
-            stt_cfg.model = stt_model_path
-        else:
-            stt_cfg.model = stt_model_value
-        stt_cfg.device = _clean_optional_string(stt_section.get("device", stt_cfg.device), stt_cfg.device)
-        stt_cfg.compute_type = _clean_optional_string(
-            stt_section.get("compute_type", stt_cfg.compute_type), stt_cfg.compute_type
-        )
-        stt_download_root = _clean_optional_string(
-            stt_section.get("download_root", stt_cfg.download_root), stt_cfg.download_root
-        )
-        stt_cfg.download_root = _resolve_project_path(stt_download_root, root)
-        stt_blacklist_path = _clean_optional_string(
-            stt_section.get("blacklist_path", stt_cfg.blacklist_path),
-            stt_cfg.blacklist_path,
-        )
-        stt_cfg.blacklist_path = _resolve_project_path(stt_blacklist_path, root)
-        stt_cfg.local_files_only = _parse_bool(
-            stt_section.get("local_files_only", stt_cfg.local_files_only), stt_cfg.local_files_only
-        )
-        stt_cfg.cpu_threads = _parse_optional_positive_int(
-            stt_section.get("cpu_threads", stt_cfg.cpu_threads), stt_cfg.cpu_threads
-        )
-        stt_cfg.num_workers = _parse_optional_positive_int(
-            stt_section.get("num_workers", stt_cfg.num_workers), stt_cfg.num_workers
-        )
-
-        stt_cfg.language = _clean_optional_string(stt_section.get("language", stt_cfg.language), stt_cfg.language)
-        stt_cfg.task = _clean_required_string(stt_section.get("task", stt_cfg.task), stt_cfg.task)
-        stt_cfg.beam_size = _parse_optional_positive_int(
-            stt_section.get("beam_size", stt_cfg.beam_size), stt_cfg.beam_size
-        )
-        stt_cfg.best_of = _parse_optional_positive_int(
-            stt_section.get("best_of", stt_cfg.best_of), stt_cfg.best_of
-        )
-        stt_cfg.patience = _parse_optional_float(stt_section.get("patience", stt_cfg.patience), stt_cfg.patience)
-        stt_cfg.temperature = _parse_temperature(stt_section.get("temperature", stt_cfg.temperature), stt_cfg.temperature)
-        stt_cfg.temperature_increment_on_fallback = _parse_optional_float(
-            stt_section.get("temperature_increment_on_fallback", stt_cfg.temperature_increment_on_fallback),
-            stt_cfg.temperature_increment_on_fallback,
-        )
-        stt_cfg.initial_prompt = _clean_optional_string(
-            stt_section.get("initial_prompt", stt_cfg.initial_prompt), stt_cfg.initial_prompt
-        )
-        stt_cfg.condition_on_previous_text = _parse_bool(
-            stt_section.get("condition_on_previous_text", stt_cfg.condition_on_previous_text),
-            stt_cfg.condition_on_previous_text,
-        )
-        stt_cfg.compression_ratio_threshold = _parse_optional_float(
-            stt_section.get("compression_ratio_threshold", stt_cfg.compression_ratio_threshold),
-            stt_cfg.compression_ratio_threshold,
-        )
-        stt_cfg.logprob_threshold = _parse_optional_float(
-            stt_section.get("logprob_threshold", stt_cfg.logprob_threshold), stt_cfg.logprob_threshold
-        )
-        stt_cfg.no_speech_threshold = _parse_optional_float(
-            stt_section.get("no_speech_threshold", stt_cfg.no_speech_threshold), stt_cfg.no_speech_threshold
-        )
-        stt_cfg.length_penalty = _parse_optional_float(
-            stt_section.get("length_penalty", stt_cfg.length_penalty), stt_cfg.length_penalty
-        )
-        stt_cfg.max_initial_timestamp = _parse_optional_float(
-            stt_section.get("max_initial_timestamp", stt_cfg.max_initial_timestamp), stt_cfg.max_initial_timestamp
-        )
-        stt_cfg.suppress_tokens = _clean_optional_string(
-            stt_section.get("suppress_tokens", stt_cfg.suppress_tokens), stt_cfg.suppress_tokens
-        )
-        stt_cfg.suppress_blank = _parse_bool(
-            stt_section.get("suppress_blank", stt_cfg.suppress_blank), stt_cfg.suppress_blank
-        )
-        stt_cfg.prompt_reset_on_temperature = _parse_bool(
-            stt_section.get("prompt_reset_on_temperature", stt_cfg.prompt_reset_on_temperature),
-            stt_cfg.prompt_reset_on_temperature,
-        )
-        stt_cfg.vad_filter = _parse_bool(stt_section.get("vad_filter", stt_cfg.vad_filter), stt_cfg.vad_filter)
-
-        vad_params_value = stt_section.get("vad_parameters", stt_cfg.vad_parameters)
-        if isinstance(vad_params_value, dict):
-            stt_cfg.vad_parameters = dict(vad_params_value)
-        elif vad_params_value in (None, ""):
-            stt_cfg.vad_parameters = None
-
-        stt_cfg.word_timestamps = _parse_bool(
-            stt_section.get("word_timestamps", stt_cfg.word_timestamps), stt_cfg.word_timestamps
-        )
-        stt_cfg.without_timestamps = _parse_bool(
-            stt_section.get("without_timestamps", stt_cfg.without_timestamps), stt_cfg.without_timestamps
-        )
-
-        sample_rate_value = stt_section.get("sample_rate", stt_cfg.sample_rate)
-        try:
-            parsed_rate = int(sample_rate_value)
-        except (TypeError, ValueError):
-            parsed_rate = stt_cfg.sample_rate
-        else:
-            if parsed_rate > 0:
-                stt_cfg.sample_rate = parsed_rate
-
-        def _as_float(value: object, current: float) -> float:
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                return float(current)
-
-        stt_cfg.min_confidence = max(
-            0.0,
-            min(1.0, _as_float(stt_section.get("min_confidence", stt_cfg.min_confidence), stt_cfg.min_confidence)),
-        )
-        stt_cfg.stability_timeout_s = max(
-            0.0,
-            _as_float(
-                stt_section.get("stability_timeout_s", stt_cfg.stability_timeout_s),
-                stt_cfg.stability_timeout_s,
-            ),
+        if stt_section.keys() & {"model", "download_root", "compute_type", "beam_size", "task"}:
+            logging.getLogger(__name__).warning(
+                "Ignoring legacy Whisper options in audio.stt. Set model_path to a verified "
+                "GigaAM Multilingual v2 snapshot or run python -m utils.gigaam_model."
+            )
+        stt_cfg.enabled = _parse_bool(stt_section.get("enabled"), stt_cfg.enabled)
+        model_path = _clean_required_string(stt_section.get("model_path"), DEFAULT_MODEL_PATH)
+        stt_cfg.model_path = _resolve_project_path(model_path, root) or DEFAULT_MODEL_PATH
+        stt_cfg.device = _clean_required_string(stt_section.get("device"), "auto").lower()
+        language = stt_section.get("language", SttCfg.language)
+        stt_cfg.language = _clean_required_string(language, "auto").lower()
+        context = _as_int(stt_section.get("future_context_ms"), SttCfg.future_context_ms)
+        if context not in (160, 320, 640):
+            raise ValueError("audio.stt.future_context_ms must be 160, 320 or 640")
+        stt_cfg.future_context_ms = context
+        stt_cfg.local_files_only = _parse_bool(stt_section.get("local_files_only"), True)
+        stt_cfg.blacklist_path = _resolve_project_path(
+            stt_section.get("blacklist_path", SttCfg.blacklist_path), root
         )
         stt_cfg.queue_wait_s = max(
-            0.0,
-            _as_float(stt_section.get("queue_wait_s", stt_cfg.queue_wait_s), stt_cfg.queue_wait_s),
-        )
-        stt_cfg.enable_punctuation = _parse_bool(
-            stt_section.get("enable_punctuation", stt_cfg.enable_punctuation), stt_cfg.enable_punctuation
+            0.05, _as_float(stt_section.get("queue_wait_s"), SttCfg.queue_wait_s)
         )
 
         emotion_section = _as_dict(a.get("emotion"))

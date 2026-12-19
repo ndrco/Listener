@@ -16,15 +16,13 @@ def test_load_resolves_project_relative_runtime_paths(monkeypatch, tmp_path):
     project_root.mkdir()
     config_dir = project_root / "config"
     models_dir = project_root / "models"
-    whisper_dir = models_dir / "whisper"
-    stt_snapshot = whisper_dir / "local-model"
+    stt_snapshot = models_dir / "local-model"
     speech_gate_dir = models_dir / "gate"
     silero_path = models_dir / "silero.jit"
 
     config_dir.mkdir()
     stt_snapshot.mkdir(parents=True)
     speech_gate_dir.mkdir(parents=True)
-    whisper_dir.mkdir(exist_ok=True)
     silero_path.write_bytes(b"")
     (config_dir / "silero.json").write_text("{}", encoding="utf-8")
     (config_dir / "speech_gate_patterns.json").write_text("{}", encoding="utf-8")
@@ -58,8 +56,8 @@ def test_load_resolves_project_relative_runtime_paths(monkeypatch, tmp_path):
                         }
                     },
                     "stt": {
-                        "model": "models/whisper/local-model",
-                        "download_root": "models/whisper",
+                        "model_path": "models/local-model",
+                        "future_context_ms": 320,
                         "blacklist_path": "config/blacklist.txt",
                     },
                 },
@@ -89,8 +87,8 @@ def test_load_resolves_project_relative_runtime_paths(monkeypatch, tmp_path):
         assert cfg.audio.processing.vad.model_config_path == str(
             (config_dir / "silero.json").resolve()
         )
-        assert cfg.audio.stt.model == str(stt_snapshot.resolve())
-        assert cfg.audio.stt.download_root == str(whisper_dir.resolve())
+        assert cfg.audio.stt.model_path == str(stt_snapshot.resolve())
+        assert cfg.audio.stt.future_context_ms == 320
         assert cfg.audio.stt.blacklist_path == str((config_dir / "blacklist.txt").resolve())
         assert cfg.control.enabled is True
         assert cfg.control.host == "127.0.0.1"
@@ -102,3 +100,33 @@ def test_load_resolves_project_relative_runtime_paths(monkeypatch, tmp_path):
     finally:
         cfg.paths = real_paths
         load(str(ROOT / "config" / "config.json"))
+
+
+def test_legacy_config_ignores_model_and_warns(tmp_path, caplog):
+    config = tmp_path / "legacy.json"
+    config.write_text(json.dumps({"audio": {"stt": {
+        "enabled": True, "device": "cpu", "model": "avazir/faster-distil-whisper-large-v3-ru",
+        "compute_type": "int8", "download_root": "models/whisper", "language": None,
+    }, "buffer": {"queue_maxsize": 0}}}))
+    try:
+        load(str(config))
+        assert "legacy Whisper" in caplog.text
+        assert cfg.audio.stt.model_path == str((ROOT / "models/gigaam-multilingual-v2").resolve())
+        assert cfg.audio.stt.device == "cpu" and cfg.audio.stt.language == "auto"
+        assert cfg.audio.stt.local_files_only
+        assert cfg.audio.buffer.queue_maxsize > 0
+        assert not hasattr(cfg.audio.stt, "compute_type")
+    finally:
+        load()
+
+
+def test_stt_rejects_unsupported_future_context(tmp_path):
+    import pytest
+
+    config = tmp_path / "bad.json"
+    config.write_text('{"audio": {"stt": {"future_context_ms": 200}}}')
+    try:
+        with pytest.raises(ValueError, match="future_context_ms"):
+            load(str(config))
+    finally:
+        load()

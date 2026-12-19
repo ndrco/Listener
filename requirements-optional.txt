@@ -1,10 +1,2 @@
-﻿# Optional dependencies
-# Required only if you enable AEC in config/audio.processing.aec
-livekit
-piper-tts>=1.4,<2
-
-# Test tooling
-pytest
-pytest-asyncio
-soundfile
-scipy
+# Compatibility with old development setup commands. Piper and LiveKit are in the runtime.
+-r requirements-test.txt

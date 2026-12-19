@@ -12,27 +12,64 @@ Listener, не загружая второй процесс модели. В к�
 Это дополнительная установка. Сначала завершите базовую настройку в
 [`INSTALL_RUS.md`](../INSTALL_RUS.md).
 
-## Почему среды должны быть отдельными
+## Голосовые ответы Codex и Piper
 
-Не устанавливайте ни один нейронный бэкенд в `.venv` Listener и не помещайте VoxCPM2 и
-CosyVoice3 в одну общую среду. Тестируемая установка использует три независимых среды
-выполнения Python:
+При `assistant.provider="codex"` Speaker получает готовый текст из
+`llm/assistant_reply` и разбивает его на сегменты. Пока Codex формирует ответ,
+озвучка не начинается. Для воспроизведения ответов Codex шлюз OpenClaw
+не требуется. В режиме `openclaw` Speaker может озвучивать предложения по
+мере прихода событий шлюза.
 
-| Процесс | Python | Важные проверенные версии |
-| --- | --- | --- |
-| Listener | 3.12 | Listener `requirements.txt` |
-| Worker VoxCPM2 | 3.11 | Torch 2.8/cu128, `voxcpm` 2.0.3, NumPy 2.x |
-| Worker CosyVoice3 | 3.10 | Torch 2.8/cu128, Transformers 4.51, NumPy 1.26, ONNX Runtime GPU 1.22 |
+Для Piper нужны `.venv/bin/python3`, пакет `piper-tts`, голос
+`models/ru_RU-irina-medium.onnx` и соседний `ru_RU-irina-medium.onnx.json`.
+Для другого голоса укажи путь в `speaker.piper.model`. Проверь
+`speaker.piper.volume` (в репозитории 0,7) и команду воспроизведения
+`speaker.playback.command` (в Linux `/usr/bin/paplay`).
 
-CosyVoice напрямую импортирует свой репозиторий и подмодуль Matcha-TTS. VoxCPM2
-использует установленный пакет `voxcpm`. Ограничения по версиям Python, NumPy,
-Transformers, ONNX и аудио различаются; их объединение делает обновления хрупкими и
-может сломать стек STT Listener. Listener запускает только worker-процесс, выбранный
-`speaker.tts.backend`, поэтому установка обоих не потребляет память графического
-процессора для обоих, если не запущены два экземпляра Listener.
+```bash
+.venv/bin/python utils/listenerctl.py speaker status --json
+.venv/bin/python utils/listenerctl.py speaker off
+.venv/bin/python utils/listenerctl.py speaker on
+```
 
-Интерпретатор worker-процесса задаётся абсолютным путём. Его не нужно активировать в
-помощью оболочки или `systemd`.
+`speaker off` выключает речь. Принятые запросы продолжают уходить в Codex,
+ответы видны в [истории](codex_RUS.md). Отдельно управляются звуковые
+[индикаторы](stt_RUS.md#звуковые-индикаторы) и `speaker.emoji_display`.
+Если внешний дисплей не используется, задай `speaker.emoji_display.enabled=false`.
+По умолчанию Listener отправляет последний символ из сегмента на
+`http://127.0.0.1:18791`. Параметр `send` принимает `last`, `first` и `none`.
+Недоступность дисплея не мешает синтезу речи.
+
+## Рекомендуемая схема окружения
+
+Для локальных ответов достаточно Piper. Для WAV через API выбери профиль
+`requirements-voxcpm2-cu128-py312.txt`. В нём Listener и процесс VoxCPM2
+используют Python 3.12, Torch 2.11 с CUDA 12.8 и Transformers 4.51.3.
+Подготовь `models/tts/voxcpm2/model/` и `references/voxcpm2/Nata.wav`.
+Объедини нужные поля с существующими настройками `speaker`
+
+```json
+{
+  "speaker": {
+    "tts_mode": "persistent",
+    "tts": {"backend": "piper"},
+    "file_render": {"enabled": true, "backend": "voxcpm2"}
+  }
+}
+```
+
+Первый запрос на файл запускает отдельный процесс VoxCPM2. Учитывай его память
+вместе с GigaAM. Чтобы проверить синтез на CPU, задай `device="cpu"`,
+`optimize=false` и `warmup=false` в `speaker.voxcpm2`. Для проверки вызови
+`GET /speaker/status` и отправь пробное задание через `POST /tts/files`.
+`file_render.available` сообщает о поддержке режима. Успешная запись WAV
+дополнительно подтверждает загрузку весов.
+
+Значение `speaker.file_render.backend="shared"` по умолчанию использует
+выбранный постоянный нейронный движок для обоих каналов. При одном Piper
+`file_render.available=false`. Если VoxCPM2 уже озвучивает ответы, тот же процесс
+создаёт WAV. Старая конфигурация CosyVoice3 по-прежнему требует `openai-whisper`
+для обработки звука и токенизации. Сохрани её отдельно для отката.
 
 ## Накладные расходы на оборудование и хранилище
 
@@ -43,7 +80,7 @@ Transformers, ONNX и аудио различаются; их объединен
 
 | Параметр | VoxCPM2 | CosyVoice3 |
 | --- | ---: | ---: |
-| Изолированная среда на диске | около 8,0 ГиБ | около 8,0 ГиБ |
+| Дополнительное отдельное окружение | не требуется | не требуется |
 | Снимок модели на диске | около 4,7 ГиБ | около 9,1 ГиБ |
 | Данные нормализации только для worker | нет | около 21 МБ WeText FST |
 | Загрузка worker-модели и прогрев | около 16,5 с | около 11,4 с в изолированном smoke-тесте |
@@ -68,9 +105,9 @@ VRAM CosyVoice3 зависит от провайдеров ONNX, `fp16`, TensorR
 оба нейронных worker-процесса вместе с CUDA STT. В штатном режиме Listener запускает
 только один из них.
 
-Установка обеих протестированных сред и обоих снимков модели занимает около 30 ГиБ без
-учёта кэшей пакетов и моделей. Во время загрузки снимка для кэшей может потребоваться
-место ещё под одну копию модели.
+Проверенное единое окружение занимает около 8,6 ГиБ без части опциональных пакетов
+Listener и заменяет примерно 23 ГиБ прежних трёх окружений. Снимкам моделей всё ещё
+нужно около 14 ГиБ; при загрузке кэш может временно потребовать ещё одну копию.
 
 Полезные измерения после запуска:
 
@@ -100,10 +137,50 @@ export LISTENER_ROOT=/absolute/path/to/Listener
 export TTS_ROOT=/opt/listener-tts
 ```
 
-Переменные предназначены только для удобства установки. Пути, записанные в JSON, должны
-быть абсолютными; Listener не расширяет переменные оболочки в `config.json`.
+Переменные предназначены только для удобства установки. Пути в JSON могут быть
+абсолютными или относительными к корню проекта Listener; переменные оболочки в
+`config.json` не раскрываются.
 
-## Установка VoxCPM2
+## Установка профиля VoxCPM2 на Python 3.12
+
+Создай новое окружение и выбери профиль CUDA с VoxCPM2 в
+[инструкции установки](../INSTALL_RUS.md#2-python-312-и-профили).
+После переключения `.venv` проверь зависимости
+
+```bash
+.venv/bin/python -m pip check
+.venv/bin/python -m utils.doctor
+```
+
+Для CosyVoice3 сохранилась [прежняя схема миграции](unified-tts-migration_RUS.md).
+Она относится к `requirements-unified-cu128-py312.txt`.
+
+Не заменяйте URL CPU-only TorchCodec стандартным wheel. На проверенном хосте с CUDA
+12.8 стандартный TorchCodec 0.15 искал `libnvrtc.so.13`. Закреплённый CPU-wheel
+устраняет ошибку загрузчика и не меняет размещение инференса.
+
+Храните ресурсы моделей внутри корня Listener, чтобы production не зависел от
+разработческого checkout:
+
+```text
+models/tts/voxcpm2/model/
+models/tts/cosyvoice3/CosyVoice/
+models/tts/cosyvoice3/wetext/
+references/voxcpm2/Nata.wav
+references/cosyvoice3/Nata.wav
+```
+
+Каталог CosyVoice должен содержать подмодуль `third_party/Matcha-TTS` и модель в
+`pretrained_models/Fun-CosyVoice3-0.5B`. Это стандартные пути Listener, поэтому поля
+путей можно не указывать в `config.json`. Для другой раскладки поддерживаются
+относительные и абсолютные override-пути.
+
+## Старые раздельные окружения
+
+Следующие два раздела сохранены для отката и машин, где проверенный профиль Python 3.12
+не подходит. При их использовании явно задайте поле `python` соответствующего бэкенда.
+
+### Установка VoxCPM2 в отдельное окружение
 
 Создайте среду Python 3.11 и установите протестированный профиль Blackwell:
 
@@ -155,7 +232,7 @@ print(VoxCPM)
 PY
 ```
 
-## Установка CosyVoice3
+### Установка CosyVoice3 в отдельное окружение
 
 Клонируйте CosyVoice рекурсивно. Субмодуль Matcha-TTS является обязательным:
 
@@ -231,9 +308,8 @@ test -f "$WETEXT_DIR/en/tn/tagger.fst"
 ## Конфигурация Listener
 
 Для нейронных бэкендов требуется `speaker.tts_mode="persistent"`. Возьмите за основу
-следующую структуру,
-замените каждый путь `/opt/listener-tts` реальным абсолютным путем установки и выберите
-ровно один `tts.backend`:
+следующую структуру и выберите ровно один `tts.backend`. Стандартные самодостаточные
+пути ресурсов повторять в конфиге не требуется:
 
 ```json
 {
@@ -264,9 +340,6 @@ test -f "$WETEXT_DIR/en/tn/tagger.fst"
       "segment_chars": 220
     },
     "voxcpm2": {
-      "python": "/opt/listener-tts/VoxCPM2/env/bin/python",
-      "model_path": "/opt/listener-tts/VoxCPM2/models/VoxCPM2",
-      "reference_wav_path": "/opt/listener-tts/VoxCPM2/reference/voice.wav",
       "device": "cuda",
       "optimize": true,
       "load_denoiser": false,
@@ -278,15 +351,10 @@ test -f "$WETEXT_DIR/en/tn/tagger.fst"
       "compile_threads": 4
     },
     "cosyvoice3": {
-      "python": "/opt/listener-tts/CosyVoice3/env/bin/python",
-      "repo_path": "/opt/listener-tts/CosyVoice3/CosyVoice",
-      "model_path": "/opt/listener-tts/CosyVoice3/CosyVoice/pretrained_models/Fun-CosyVoice3-0.5B",
-      "prompt_wav_path": "/opt/listener-tts/CosyVoice3/reference/voice.wav",
       "device": "cuda",
       "local_files_only": true,
       "fp16": true,
       "load_trt": false,
-      "wetext_path": "/opt/listener-tts/CosyVoice3/models/wetext",
       "warmup": true,
       "speed": 1.0,
       "enable_vocal_events": false
@@ -294,6 +362,10 @@ test -f "$WETEXT_DIR/en/tn/tagger.fst"
   }
 }
 ```
+
+Если поле `python` отсутствует, оба worker-процесса используют тот же интерпретатор,
+что и Listener. Для старого раздельного окружения по-прежнему можно указать абсолютный
+путь `python`.
 
 Чтобы использовать CosyVoice3, измените только:
 
@@ -328,11 +400,11 @@ cd "$LISTENER_ROOT"
   --log-level INFO say '😔 Иногда тишина остаётся единственной собеседницей.'
 ```
 
-Запустите Listener нормально только после того, как это удастся:
+После проверки запусти `.venv/bin/python main.py`, если Listener ещё не работает.
+Во втором терминале запроси подробный статус.
 
 ```bash
-.venv/bin/python main.py
-.venv/bin/python utils/listenerctl.py speaker status
+.venv/bin/python utils/listenerctl.py speaker status --json
 ```
 
 Статус Speaker отображает выбранный бэкенд, PID worker-процесса, ошибки запуска и генерации,
@@ -351,7 +423,7 @@ journalctl --user -u listener.service -f
 падение или принудительное завершение аудиопроцесса не может завершить Listener или
 постоянный worker модели.
 
-Проигрыватель привязан ко всему `run_id` OpenClaw, а не к отдельному предложению. Он
+Один проигрыватель обслуживает весь ответ Codex или OpenClaw (`run_id`). Он
 один раз накапливает начальный prebuffer, остаётся открытым между сегментами очереди и
 сливает данные только после маркера завершения ответа. Ducking включается непосредственно
 перед запуском subprocess и восстанавливается после закрытия stdin и опустошения буферов
@@ -387,9 +459,8 @@ Listener не повторяет автоматически сегмент по�
 
 ## Создание WAV без второго TTS-процесса
 
-Когда Listener уже работает с `tts_mode="persistent"` и выбранным бэкендом
-`voxcpm2` или `cosyvoice3`, через control API можно ставить в очередь задачи файловой
-озвучки:
+В режиме `shared` постоянный VoxCPM2 или CosyVoice3 принимает файловые задания
+через API. Команды такие же и для отдельного процесса VoxCPM2 с Piper.
 
 ```bash
 .venv/bin/python utils/listenerctl.py tts-file render \
@@ -425,8 +496,7 @@ WAV-заголовка. При ошибке или отмене частичны
 при перезапуске Listener все записи очищаются. Готовые WAV остаются на диске, пока
 пользователь не удалит или не заархивирует их.
 
-Этот путь использует существующий `NeuralWorkerClient`: отдельный worker
-VoxCPM2/CosyVoice3 не запускается, второй экземпляр модели в RAM или VRAM не появляется.
+В режиме `shared` используется существующий `NeuralWorkerClient` и одна копия модели.
 Если worker ещё не был загружен, первая задача оплачивает обычное время загрузки и
 прогрева. Для моно PCM16 файл занимает примерно 2,75 МиБ/мин при 24 кГц CosyVoice3 или
 5,49 МиБ/мин при 48 кГц VoxCPM2 плюс 44 байта WAV-заголовка.
@@ -445,8 +515,8 @@ VoxCPM2/CosyVoice3 не запускается, второй экземпляр 
 
 ## Инструкции по созданию стиля эмодзи
 
-OpenClaw может запросить стиль речи, поставив один эмодзи из разрешенного списка в
-начале предложения. Listener удаляет все emoji из произносимого текста и отправляет
+Эмодзи из разрешённого списка в начале ответа Codex или OpenClaw может
+задать стиль речи. Listener удаляет все emoji из произносимого текста и отправляет
 фиксированную, нейтральную для модели инструкцию для ведущих emoji из разрешённого
 списка. Произвольный текст помощника никогда не превращается в инструкцию.
 
@@ -494,7 +564,7 @@ VoxCPM2, CosyVoice3, резервного Piper и создания WAV нейр
 
 CosyVoice3 по-прежнему напрямую вызывает свой токенизатор, поэтому стандартный
 английский frontend WeText после этого не применяется. `rutextnorm` устанавливается
-в основное окружение Listener через `requirements.txt`; изолированным окружениям
+в основное окружение Listener через `requirements-base.txt`. Изолированным окружениям
 моделей пакет не нужен. Если нормализация включена, отсутствие пакета считается
 ошибкой создания TTS-движка; неожиданная ошибка при обработке отдельной реплики
 приводит к использованию исходного текста. Отключить функцию можно через
@@ -504,7 +574,7 @@ CosyVoice-специфичные ключ конфигурации и перем
 
 В случае `leading_emoji_only=true` завершающий эмодзи доступен только для отображения.
 При `inherit_within_run=true` ведущий emoji задаёт стиль следующим
-предложения в том же OpenClaw `runId`, затем состояние отбрасывается при финализации,
+предложениям того же ответа. Затем состояние сбрасывается при завершении,
 ошибке, прерывании или перебивании. Это важно для потоковой передачи: завершающий
 emoji появляется после того, как предложение уже могло попасть в очередь TTS.
 

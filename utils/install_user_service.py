@@ -10,12 +10,20 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE_PATH = PROJECT_ROOT / "deploy" / "systemd" / "listener.service"
-DEFAULT_TEMPLATE_ROOT = "/home/re/src/Listener"
+DEFAULT_TEMPLATE_ROOT = "@PROJECT_ROOT@"
 
 
 def build_unit_text(project_root: Path, *, template_path: Path = TEMPLATE_PATH) -> str:
     text = template_path.read_text(encoding="utf-8")
-    return text.replace(DEFAULT_TEMPLATE_ROOT, str(project_root.resolve()))
+    root = str(project_root.resolve())
+    if "\n" in root or "\r" in root:
+        raise ValueError("systemd paths cannot contain newlines")
+    root = root.replace("%", "%%")
+    quoted = root.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$")
+    return "".join(
+        line.replace(DEFAULT_TEMPLATE_ROOT, quoted if line.startswith("Exec") else root)
+        for line in text.splitlines(keepends=True)
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

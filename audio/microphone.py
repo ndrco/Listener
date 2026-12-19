@@ -113,6 +113,7 @@ class MicrophoneStream:
 
         # Create input stream.
         self._stream = module.InputStream(**stream_kwargs)
+        self._first_frame = asyncio.Event()
 
         # Start stream.
         self._running = True
@@ -122,9 +123,25 @@ class MicrophoneStream:
                 start_method()
                 if self._debug:
                     log.debug("audio.microphone: input stream started successfully")
-            except Exception:  # pragma: no cover - backend compatibility
-                log.debug("audio.microphone: stream.start() failed; assuming auto-started", exc_info=True)
+            except Exception:
+                # A backend may have auto-started before start() was called.
+                try:
+                    if not getattr(self._stream, "active", False):
+                        raise
+                    await self.wait_for_frame()
+                except (Exception, asyncio.CancelledError):
+                    await self.stop()
+                    raise
         return self
+
+    async def wait_for_frame(self, timeout: float = 3.0) -> None:
+        """Check the callback without consuming the initial PCM block."""
+        try:
+            await asyncio.wait_for(self._first_frame.wait(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError("Microphone did not deliver an initial frame") from exc
+        if not getattr(self._stream, "active", True):
+            raise RuntimeError("Microphone stream is inactive")
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         """Gracefully stop stream on ``async with`` exit."""
@@ -227,7 +244,10 @@ class MicrophoneStream:
 
         def _safe_put(chunk: bytes) -> None:
             try:
+                if not self._running:
+                    return
                 self._queue.put_nowait(chunk)
+                self._first_frame.set()
             except asyncio.QueueFull:
                 if self._debug:
                     log.debug("audio.microphone: dropping input frame (queue full)")
@@ -240,7 +260,10 @@ class MicrophoneStream:
         if self._queue_closed:
             return
         self._queue_closed = True
-        await self._queue.put(None)
+        # No consumer may remain when a bounded input queue is closed.
+        if self._queue.full():
+            self._queue.get_nowait()
+        self._queue.put_nowait(None)
 
         if self._debug:
             log.debug("audio.microphone: queue closed")

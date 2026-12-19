@@ -1,10 +1,6 @@
-"""Speech-to-text engines for the audio subsystem."""
+"""Speech-to-text for the audio subsystem."""
 
-from .streaming import StreamingTranscriberConfig, WhisperStreamingTranscriber
-from .whisper_engine import WhisperEngine
+from .gigaam_engine import GigaAMEngine, Transcript
+from .streaming import StreamingTranscriber
 
-__all__ = [
-    "WhisperEngine",
-    "WhisperStreamingTranscriber",
-    "StreamingTranscriberConfig",
-]
+__all__ = ["GigaAMEngine", "Transcript", "StreamingTranscriber"]

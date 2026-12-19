@@ -9,11 +9,15 @@ import logging
 from audio.microphone import MicrophoneStream
 from audio.processing import AudioProcessor
 from audio.writer import BufferedSpeechWriter
-from audio.stt.streaming import WhisperStreamingTranscriber
+from audio.stt.streaming import StreamingTranscriber
 from core.bus import EventBus, bus as default_bus
 from core.config import cfg
 
 log = logging.getLogger(__name__)
+
+_MIC_RETRIES = 3
+_MIC_RETRY_DELAY = 1.0
+_FRAME_TIMEOUT = 3.0
 
 
 class AudioAgent:
@@ -25,11 +29,13 @@ class AudioAgent:
         self._microphone: MicrophoneStream | None = None
         self._processor: AudioProcessor | None = None
         self._writer: BufferedSpeechWriter | None = None
-        self._transcriber: WhisperStreamingTranscriber | None = None
+        self._transcriber: StreamingTranscriber | None = None
 
         self._exit_stack: contextlib.AsyncExitStack | None = None
         self._microphone_task: asyncio.Task[None] | None = None
 
+        self._capture_error: str | None = None
+        self._stt_error: str | None = None
         self._running: bool = False
         self._paused: bool = False
         self._stopping: bool = False
@@ -44,28 +50,31 @@ class AudioAgent:
         self._paused = False
         self._exit_stack = contextlib.AsyncExitStack()
 
+        self._stt_error = None
+        self._capture_error = None
         try:
-            self._microphone = await self._exit_stack.enter_async_context(
-                MicrophoneStream(bus=self._bus)
-            )
-            self._processor = await self._exit_stack.enter_async_context(
-                AudioProcessor(bus=self._bus)
-            )
-
             self._writer = BufferedSpeechWriter.from_config(bus=self._bus)
-            self._transcriber = WhisperStreamingTranscriber(
+            self._transcriber = StreamingTranscriber(
                 self._writer,
                 bus=self._bus,
                 on_final=self._on_final_transcript,
             )
-            await self._transcriber.start()
-
+            try:
+                # Avoid recording while the model is loading.
+                await self._transcriber.start()
+            except Exception as exc:
+                self._stt_error = str(exc)
+                raise
+            self._processor = await self._exit_stack.enter_async_context(
+                AudioProcessor(bus=self._bus, publish_only=True)
+            )
+            await self._open_microphone()
             self._running = True
             self._microphone_task = asyncio.create_task(
                 self._run_microphone_loop(), name="AudioAgent.microphone"
             )
             log.info("AudioAgent: pipeline started")
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             log.exception("AudioAgent: failed to start pipeline")
             await self._shutdown_resources()
             raise
@@ -113,6 +122,10 @@ class AudioAgent:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
+            if self._microphone is not None:
+                await self._microphone.stop()
+                self._microphone = None
+
             if self._transcriber is not None:
                 try:
                     await self._transcriber.stop()
@@ -139,31 +152,65 @@ class AudioAgent:
         finally:
             self._stopping = False
 
-    async def _run_microphone_loop(self) -> None:
-        processor = self._processor
-        microphone = self._microphone
-        if processor is None or microphone is None:
+    def stt_status(self) -> dict:
+        if self._transcriber is not None:
+            return self._transcriber.status()
+        return {"state": "failed" if self._stt_error else "stopped", "error": self._stt_error}
+
+    def capture_status(self) -> dict:
+        return {
+            "state": "started" if self._running and not self._capture_error else "failed",
+            "error": self._capture_error,
+            "aec": self._processor.aec_status() if self._processor else "disabled",
+        }
+
+    async def _open_microphone(self) -> None:
+        for attempt in range(_MIC_RETRIES):
+            if attempt:
+                await asyncio.sleep(_MIC_RETRY_DELAY)
+            microphone = MicrophoneStream(bus=self._bus, queue_maxsize=32)
+            try:
+                await microphone.__aenter__()
+                await microphone.wait_for_frame(timeout=_FRAME_TIMEOUT)
+            except (Exception, asyncio.CancelledError) as exc:
+                await microphone.stop()
+                self._capture_error = str(exc) or "Microphone failed to start"
+                if isinstance(exc, asyncio.CancelledError) or attempt + 1 == _MIC_RETRIES:
+                    raise
+                log.warning("AudioAgent: microphone unavailable (%s), retrying", exc)
+                continue
+            self._microphone = microphone
+            self._capture_error = None
             return
 
+    async def _run_microphone_loop(self) -> None:
+        processor = self._processor
+        assert processor is not None
         try:
-            async for chunk in microphone:
-                if not self._running:
-                    break
-                if not chunk:
-                    continue
+            while self._running:
+                microphone = self._microphone
+                assert microphone is not None
                 try:
-                    await processor.submit(chunk)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    log.exception("AudioAgent: failed to submit audio frame")
-                    break
+                    # Silence still supplies PCM blocks. A timeout means no callbacks.
+                    chunk = await asyncio.wait_for(anext(microphone), timeout=_FRAME_TIMEOUT)
+                except (TimeoutError, StopAsyncIteration, OSError, RuntimeError) as exc:
+                    self._capture_error = str(exc) or "Microphone lost input frames"
+                    log.warning("AudioAgent: %s, reopening input", self._capture_error)
+                    await microphone.stop()
+                    self._microphone = None
+                    await self._open_microphone()
+                    continue
+                await processor.submit(chunk)
         except asyncio.CancelledError:
-            pass
-        except Exception:
-            log.exception("AudioAgent: microphone loop failed")
-        finally:
+            raise
+        except Exception as exc:
+            self._capture_error = str(exc) or "Audio capture failed"
             self._running = False
+            log.exception("AudioAgent: capture stopped")
+            if cfg.service.strict_startup:
+                await self._bus.publish(
+                    cfg.events.app.stop, source="audio", reason=self._capture_error, fatal=True
+                )
             if not self._stopping:
                 asyncio.create_task(self._shutdown_resources())
 

@@ -151,7 +151,7 @@ AEC runs before the high-pass filter, noise suppression, and AGC. If LiveKit is 
 On Linux, first look at the available monitor sources:
 
 ```bash
-python3 utils/list_devices.py --monitors
+.venv/bin/python utils/list_devices.py --monitors
 ```
 
 If you want to capture the name Pulse/PipeWire source, leave
@@ -163,21 +163,10 @@ If no loopback source is found or opened, the pipeline will continue to work
 without loopback capture and will write a warning in the log. To start without AEC
 set `audio.processing.aec.enabled=false`.
 
-For OpenClaw on Linux, it is usually enough to:
-
-```json
-{
-  "openclaw": {
-    "enabled": true,
-    "command": "openclaw"
-  }
-}
-```
-
-If OpenClaw is not needed, set `openclaw.enabled=false`.
-
-The Windows-specific example with the OpenClaw WSL command and WASAPI loopback lies in
-`config/config.windows.example.json`.
+Assistant selection is independent of AEC. The `codex` and `local` providers
+require no OpenClaw installation. For WASAPI on Windows, copy only the relevant
+audio settings from the [sample](../config/config.windows.example.json).
+The sample also enables OpenClaw via WSL.
 
 ### High-Pass Filter and DC Offset Removal
 
@@ -281,13 +270,50 @@ If the values are out of range, they are automatically corrected when the config
 `audio.writer.BufferedSpeechWriter` subscribes to `cfg.events.audio.processed_frame` and `cfg.events.audio.voice_activity` events, accumulating PCM frames before, during, and after the VAD event. This allows you to send segments to the speech recognition engine without cropped beginnings and ends. The behavior is configured through the `audio.buffer` section in `config/config.json` (and, accordingly, `cfg.audio.buffer`):
 
 * `pre_roll_ms` — how many milliseconds of PCM to keep in the ring buffer before voice activation;
-* `post_roll_ms` — post-buffer duration after voice deactivation until the end of the segment;
+* `post_roll_ms` sets how long to wait for speech to resume after VAD goes inactive.
 * `max_silence_ms` is the maximum permissible silence between active frames, after which the segment ends;
 * `max_segment_duration_ms` — limit on the duration of one segment (milliseconds);
 * `max_segment_bytes` — maximum segment size in bytes (limits the accumulated PCM);
-* `queue_maxsize` — limit on the number of prepared segments in the internal queue (0 — no limit).
+* `queue_maxsize` limits waiting segments (default 8). A full queue discards the oldest segment. Non-positive values select the default limit.
 
 You can create an instance through `BufferedSpeechWriter.from_config()`, which automatically reads values from `cfg.audio.buffer`.
+
+## Testing pauses
+
+In the [shipped configuration](../config/config.json), `pre_roll_ms=300`
+retains the beginning of each phrase. Once VAD reports inactivity, Listener
+waits another `post_roll_ms=800` ms. If VAD detects speech again during
+this interval, both parts stay in one segment. The timer starts at the VAD
+event, so 800 ms is not a precise limit on a physical pause. VAD has its own
+settings including `min_silence_duration_ms=400`. The buffer caps the wait at
+`max_silence_ms=1000`. Continuous speech splits at 30 seconds or 5 MiB.
+
+Stop the main Listener instance first so it cannot process and forward the
+same test phrases. [Prepare local models](../INSTALL.md#3-local-models-and-checks).
+Run one command at a time from the project root. Press `Ctrl+C` after each
+trial or wait for the five-minute automatic stop.
+
+```bash
+PYTHONPATH=. .venv/bin/python tests/manual_voice.py --mic --post-roll-ms 50
+PYTHONPATH=. .venv/bin/python tests/manual_voice.py --mic --post-roll-ms 800
+```
+
+1. In both trials, say “Кодекс, сравни поездку на поезде … и на машине”.
+   Use the same short pause in the middle, then repeat with a longer pause.
+2. Count the transcript lines and check the `phrase_id` values. One ID for the
+   full sentence means the pause stayed within one segment. The additional
+   “ПРИНЯТО SpeechGate” line with the same ID indicates gate acceptance.
+3. Compare “после VAD” (time since VAD inactivity) and queue drops. The delay
+   includes segment completion and recognition. A longer wait also delays
+   commands such as “Кодекс, стоп”.
+
+The [script](../tests/manual_voice.py) prints recognized text in the terminal.
+It runs without an assistant or playback and leaves the configuration file
+unchanged. `--post-roll-ms` accepts 50, 300 or 800. Omit the option to use the
+configured value. To make a change permanent, edit `audio.buffer.post_roll_ms`
+and restart Listener. To restore the shipped setting, set it to 800 and
+restart again. A service reload does not reread this setting. The
+[SpeechGate attention window](stt.md) filters already completed phrases.
 
 ## `audio.emotion`
 
@@ -299,7 +325,7 @@ active stage of the Listener pipeline.
 ## Related Components and Tests
 
 * The `audio` package contains `microphone`, `processing`, `stt`, `writer` modules and service files like `config/silero_vad_config.json`.
-* Integration and unit checks lie in `tests/test_microphone.py`, `tests/test_audio_processing.py`, `tests/test_vad_pipeline.py`, `tests/test_vad_pipeline_local_vad.py`, `tests/test_windows_audio_processing.py`, `tests/test_audio_stt.py`, `tests/test_whisper_engine.py`, `tests/test_silero_vad_helper.py`, `tests/test_record.py`.
+* Integration and unit checks lie in `tests/test_microphone.py`, `tests/test_audio_processing.py`, `tests/test_vad_pipeline.py`, `tests/test_vad_pipeline_local_vad.py`, `tests/test_windows_audio_processing.py`, `tests/test_audio_stt.py`, `tests/test_gigaam_engine.py`, `tests/test_silero_vad_helper.py`, `tests/test_record.py`.
 * The configuration and type diagrams are described in `core.config`.
 
 Use this document as an entry point when configuring, extending, and debugging the audio subsystem.

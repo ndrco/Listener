@@ -2,10 +2,13 @@
 
 [English version](openclaw.md)
 
-Listener интегрируется с OpenClaw в нескольких направлениях:
+Этот раздел нужен только для `assistant.provider="openclaw"`.
+[Голосовые диалоги Codex](codex_RUS.md) и режим `local` работают без шлюза.
 
-1. Принятые голосовые фразы отправляются в OpenClaw через `openclaw gateway call
-   chat.send`.
+1. Для принятых фраз Listener вызывает `chat.send` через WebSocket шлюза
+   (`transport="gateway_ws"`). Если вызов завершился ошибкой, Listener
+   пробует `openclaw gateway call chat.send`. Значение `"cli"` выбирает
+   командную строку сразу.
 2. OpenClaw может управлять режимом SpeechGate Listener с помощью встроенного навыка
    рабочего пространства `listener-control` и `utils/listenerctl.py`.
 3. Listener может озвучивать ответы OpenClaw локально через встроенного агента Speaker и
@@ -26,9 +29,11 @@ OpenClaw skill -> Listener control API -> existing neural worker -> WAV file
 
 ```json
 {
+  "assistant": {"provider": "openclaw"},
   "openclaw": {
     "enabled": true,
     "command": "openclaw",
+    "transport": "gateway_ws",
     "source_topic": "llm/accepted_phrase",
     "session_key": "main",
     "gateway_url": null,
@@ -42,8 +47,10 @@ OpenClaw skill -> Listener control API -> existing neural worker -> WAV file
 
 ## Имя/личность помощника
 
-SpeechGate не хранит имена помощников в `config/speech_gate_patterns.json`. Вместо
-этого Listener автоматически обнаруживает файл идентификации рабочей области OpenClaw:
+Проверь `speech_gate.assistant_names` в `config/config.json`. При смене
+провайдера убери из списка обращения «Кодекс» и `Codex`, если они больше
+не нужны. Поле `assistant_names` в `speech_gate_patterns.json` игнорируется.
+В режиме OpenClaw Listener также ищет `IDENTITY.md` в следующих местах.
 
 - `OPENCLAW_IDENTITY_FILE`
 - `OPENCLAW_WORKSPACE/IDENTITY.md`
@@ -77,6 +84,8 @@ Listener запускает локальный API управления HTTP, к
 ```text
 GET  /
 GET  /health
+GET  /ready
+POST /shutdown
 GET  /speech-gate/status
 POST /speech-gate/mode
 POST /speech-gate/reset
@@ -122,10 +131,10 @@ Listener и звуковые сигналы остаются приглушён�
 - `normal` — обычная направленная фильтрация речи.
 - `mute` - проходят только прямые вызовы по имени помощника.
 - `chatty` — проходят все непустые фразы.
-- `standby` — все фразы заблокированы; требуется TTL.
+- `standby` — обычные фразы блокируются, локальные команды работают. Для CLI и HTTP требуется TTL.
 
 `chatty` и другие временные режимы оцениваются по времени начала сегмента STT, поэтому
-фраза, начавшаяся внутри окна TTL, по-прежнему использует этот режим, даже если Whisper
+фраза, начавшаяся внутри окна TTL, по-прежнему использует этот режим, даже если GigaAM
 завершается после истечения срока TTL.
 
 ## Работа Speaker
@@ -161,10 +170,10 @@ Listener удаляет эмодзи из текста, отправленног
 listener.service`, чтобы сбросить SpeechGate/Speaker и восстановить сохранённые уровни громкости
 PipeWire/PulseAudio.
 
-Репозиторий `config/config.json` в настоящее время содержит машинно-специфичный пример,
-указывающий на соседний checkout `/home/re/src/Speaker`. На другом компьютере
-следует либо заменить эти пути, либо установить `speaker.enabled=false`, пока ваша
-локальная установка Piper не будет готова.
+Стандартная команда Piper использует собственную `.venv` Listener, а стандартная модель
+находится по пути `models/ru_RU-irina-medium.onnx`. Поместите рядом соответствующий
+JSON-файл либо установите `speaker.enabled=false`, пока локальная установка Piper не
+будет готова.
 
 Полезные проверки во время выполнения:
 
@@ -235,15 +244,23 @@ OpenClaw, но не произносится локально.
 
 ## Установка навыка OpenClaw
 
-Из репозитория Listener:
+В корне репозитория Listener выполни команды для первой установки.
+Скрипт пропустит уже существующие каталоги навыков. Для обновления
+сначала сравни локальные правки и сохрани прежние версии отдельно.
 
 ```bash
-OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
-mkdir -p "$OPENCLAW_WORKSPACE/skills"
-for skill in listener-control listener-speaker-off listener-tts-file; do
-  rm -rf "$OPENCLAW_WORKSPACE/skills/$skill"
-  cp -R "openclaw/skills/$skill" "$OPENCLAW_WORKSPACE/skills/"
-done
+(
+  set -e
+  OPENCLAW_WORKSPACE="$(openclaw config get agents.defaults.workspace)"
+  test -d "$OPENCLAW_WORKSPACE"
+  mkdir -p "$OPENCLAW_WORKSPACE/skills"
+  for skill in listener-control listener-speaker-off listener-tts-file; do
+    target="$OPENCLAW_WORKSPACE/skills/$skill"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      cp -R "openclaw/skills/$skill" "$target"
+    fi
+  done
+)
 ```
 
 Добавьте примечания к локальному пути к OpenClaw `TOOLS.md`:

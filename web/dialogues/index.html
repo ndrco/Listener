@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Голосовые диалоги · Listener</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <aside id="history">
+    <div class="brand"><img src="/mark.svg" width="38" height="38" alt="">Listener</div>
+    <div class="filters">
+      <h2>Диалоги <span id="count"></span></h2>
+      <label class="search">
+        <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+        <input type="search" id="search" autocomplete="off" placeholder="Поиск по тексту" aria-label="Поиск по тексту">
+      </label>
+    </div>
+    <nav id="sessions" aria-label="Голосовые диалоги"></nav>
+    <div class="foot">
+      <svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+      На этом компьютере
+    </div>
+  </aside>
+  <button hidden id="shade" aria-label="Закрыть список диалогов"></button>
+  <main>
+    <header>
+      <button id="menu" aria-label="Показать диалоги" aria-expanded="false" aria-controls="history">
+        <svg viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></svg>
+      </button>
+      <div class="heading">
+        <h1 id="title">Голосовые диалоги</h1>
+        <div id="subtitle"></div>
+      </div>
+      <button id="latest" hidden>К последнему</button>
+      <a id="codex" hidden title="Открыть в приложении Codex" aria-label="Открыть в приложении Codex">
+        <span>Открыть в Codex</span>
+        <svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-10 10M10 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/></svg>
+      </a>
+    </header>
+    <div id="notice" role="status" hidden></div>
+    <section id="scroll" aria-label="Текст диалога" tabindex="0">
+      <div id="messages" role="log" aria-live="polite"></div>
+    </section>
+    <button id="down" hidden>Вниз <svg viewBox="0 0 24 24"><path d="M12 4v16m-7-7 7 7 7-7"/></svg></button>
+    <footer>
+      <div id="connection"><i></i><span id="state">Подключение</span></div>
+      <span id="updated"></span>
+    </footer>
+  </main>
+</body>
+</html>

@@ -329,8 +329,11 @@ class SpeechGateAgent:
                     dropped_pending = int(maybe_result or 0)
                 except Exception:
                     log.exception(
-                        "speech_gate: failed to clear pending OpenClaw input before local stop"
+                        "speech_gate: failed to interrupt local speech or assistant input"
                     )
+            if cfg.assistant.provider != "openclaw":
+                await emit_indicator(INDICATOR_INTERRUPTED)
+                return
             try:
                 result = await abort_openclaw_chat_session(session_key)
             except FileNotFoundError:

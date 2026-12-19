@@ -136,7 +136,7 @@ AEC выполняется перед высокочастотным фильт�
 На Linux сначала посмотрите доступные monitor-источники:
 
 ```bash
-python3 utils/list_devices.py --monitors
+.venv/bin/python utils/list_devices.py --monitors
 ```
 
 Если хотите захват именно по имени Pulse/PipeWire source, оставьте
@@ -148,21 +148,10 @@ monitor, задайте `audio.processing.aec.loopback_device_index`.
 без loopback-захвата и напишет предупреждение в лог. Для запуска без AEC
 установите `audio.processing.aec.enabled=false`.
 
-Для OpenClaw на Linux обычно достаточно:
-
-```json
-{
-  "openclaw": {
-    "enabled": true,
-    "command": "openclaw"
-  }
-}
-```
-
-Если OpenClaw не нужен, установите `openclaw.enabled=false`.
-
-Windows-специфичный пример с WSL-командой OpenClaw и WASAPI loopback лежит в
-`config/config.windows.example.json`.
+Выбор ассистента независим от AEC. В режиме `codex` или `local` установка
+OpenClaw не нужна. Параметры WASAPI для Windows см. в
+[примере конфигурации](../config/config.windows.example.json). Переноси только
+нужные настройки аудио, поскольку пример также включает OpenClaw через WSL.
 
 ### Высокочастотный фильтр и удаление DC-смещения
 
@@ -263,13 +252,52 @@ VAD накапливает результаты `webrtcvad.is_speech` покад
 `audio.writer.BufferedSpeechWriter` подписывается на события `cfg.events.audio.processed_frame` и `cfg.events.audio.voice_activity`, накапливая PCM-кадры до, во время и после VAD-события. Это позволяет отправлять в движок распознавания речи сегменты без обрезанных начал и концов. Поведение настраивается через секцию `audio.buffer` в `config/config.json` (и, соответственно, `cfg.audio.buffer`):
 
 * `pre_roll_ms` — сколько миллисекунд PCM держать в кольцевом буфере до активации голоса;
-* `post_roll_ms` — длительность постбуфера после деактивации голоса до завершения сегмента;
+* `post_roll_ms` задаёт время ожидания продолжения речи после сигнала VAD о тишине.
 * `max_silence_ms` — максимально допустимая тишина между активными кадрами, по достижении которой сегмент завершается;
 * `max_segment_duration_ms` — ограничение на длительность одного сегмента (миллисекунды);
 * `max_segment_bytes` — максимальный размер сегмента в байтах (ограничивает накопленный PCM);
-* `queue_maxsize` — ограничение на количество подготовленных сегментов во внутренней очереди (0 — без ограничения).
+* `queue_maxsize` — число ожидающих сегментов (по умолчанию 8). При переполнении удаляется старейший. Неположительное значение возвращает лимит по умолчанию.
 
 Создать экземпляр можно через `BufferedSpeechWriter.from_config()`, который автоматически читает значения из `cfg.audio.buffer`.
+
+## Проверка пауз
+
+В [конфигурации репозитория](../config/config.json) `pre_roll_ms=300` сохраняет
+начало фразы. Когда VAD сообщает об окончании речи, Listener ждёт ещё
+`post_roll_ms=800` мс. Если VAD снова обнаружит речь за это время, обе части
+попадут в один сегмент. Отсчёт начинается с события VAD, поэтому 800 мс
+не задают точный предел физической паузы. У VAD есть собственные настройки,
+включая `min_silence_duration_ms=400`. Буфер ограничивает ожидание значением
+`max_silence_ms=1000`. Непрерывная речь делится на сегменты при достижении
+30 секунд или 5 МиБ.
+
+Чтобы сравнить настройки, сначала останови основной экземпляр Listener.
+Иначе он может обработать и отправить те же фразы. Подготовь локальные
+модели по [инструкции](../INSTALL_RUS.md#3-локальные-модели-и-проверка).
+В корне проекта запускай по одной команде. Завершай каждый прогон через
+`Ctrl+C` или дождись автоматической остановки через пять минут.
+
+```bash
+PYTHONPATH=. .venv/bin/python tests/manual_voice.py --mic --post-roll-ms 50
+PYTHONPATH=. .venv/bin/python tests/manual_voice.py --mic --post-roll-ms 800
+```
+
+1. В обоих прогонах скажи «Кодекс, сравни поездку на поезде … и на машине».
+   Сделай одинаковую короткую паузу в середине, затем повтори с более длинной.
+2. Проверь число строк с текстом и `phrase_id`. Один идентификатор на всю
+   фразу означает, что пауза её не разделила. Строка «ПРИНЯТО SpeechGate»
+   с тем же идентификатором показывает решение фильтра.
+3. Сравни «после VAD» и число потерь очереди. Задержка включает ожидание
+   конца сегмента и распознавание. Чем дольше ожидание, тем позже срабатывает
+   и команда «Кодекс, стоп».
+
+[Скрипт](../tests/manual_voice.py) выводит распознанный текст в терминал.
+Он не запускает ассистента или озвучку и не правит файл конфигурации.
+Допустимые значения `--post-roll-ms` равны 50, 300 и 800. Без этого аргумента
+используется значение из файла. Для постоянной настройки измени
+`audio.buffer.post_roll_ms` и перезапусти Listener. Для возврата к настройке
+репозитория укажи 800 и снова перезапусти. `reload` эту настройку не читает.
+[Окно внимания SpeechGate](stt_RUS.md) влияет на отбор уже готовых реплик.
 
 ## `audio.emotion`
 
@@ -281,7 +309,7 @@ VAD накапливает результаты `webrtcvad.is_speech` покад
 ## Связанные компоненты и тесты
 
 * Пакет `audio` содержит модули `microphone`, `processing`, `stt`, `writer` и служебные файлы вроде `config/silero_vad_config.json`.
-* Интеграционные и модульные проверки лежат в `tests/test_microphone.py`, `tests/test_audio_processing.py`, `tests/test_vad_pipeline.py`, `tests/test_vad_pipeline_local_vad.py`, `tests/test_windows_audio_processing.py`, `tests/test_audio_stt.py`, `tests/test_whisper_engine.py`, `tests/test_silero_vad_helper.py`, `tests/test_record.py`.
+* Интеграционные и модульные проверки лежат в `tests/test_microphone.py`, `tests/test_audio_processing.py`, `tests/test_vad_pipeline.py`, `tests/test_vad_pipeline_local_vad.py`, `tests/test_windows_audio_processing.py`, `tests/test_audio_stt.py`, `tests/test_gigaam_engine.py`, `tests/test_silero_vad_helper.py`, `tests/test_record.py`.
 * Конфигурация и схемы типов описаны в `core.config`.
 
 Используйте данный документ как точку входа при настройке, расширении и отладке аудио-подсистемы.

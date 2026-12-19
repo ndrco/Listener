@@ -1,4 +1,4 @@
-"""Integrated OpenClaw response speaker runtime."""
+"""Local speech playback and optional OpenClaw gateway integration."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from audio.ducking import PulseAudioDucker
+from core.bus import Event, EventBus, bus as default_bus
 from core.config import cfg
 from core import perf
 from core.runtime_state import RuntimeStateStore
@@ -416,17 +417,22 @@ class SpeechPlaybackController:
 
 
 class SpeakerAgent:
-    """OpenClaw Gateway listener that voices assistant replies locally."""
+    """Voice assistant replies from the local bus or OpenClaw."""
 
     def __init__(
         self,
         *,
         config: SpeakerConfig | None = None,
+        provider: str | None = None,
+        bus: EventBus | None = None,
         gateway_factory: Callable[[object], GatewayClient] | None = None,
         speech: SpeechEngine | None = None,
         state_store: RuntimeStateStore | None = None,
     ) -> None:
         self._config = config or cfg.speaker
+        self._provider = provider or cfg.assistant.provider
+        self._bus = bus or default_bus
+        self._reply_topic = cfg.events.llm.assistant_reply
         self._state_store = state_store or RuntimeStateStore.from_config()
         self._enabled_source = "config"
         self._enabled_reason = ""
@@ -451,8 +457,20 @@ class SpeakerAgent:
             else None,
             style_resolver=EmojiStyleResolver(self._config.tts.style),
         )
+        # A separate file worker is opt-in. Its first generate() loads VoxCPM2
+        # lazily, so Piper playback does not pay for a second model at startup.
+        self._file_speech = self._speech
+        if (
+            self._config.file_render.enabled
+            and self._config.file_render.backend == "voxcpm2"
+            and self._config.tts.backend != "voxcpm2"
+        ):
+            file_config = self._config.merge_dict(
+                {"tts": {"backend": "voxcpm2"}, "tts_mode": "persistent"}
+            )
+            self._file_speech = create_speech_engine(file_config)
         self._file_renderer = TTSFileRenderer(
-            speech=self._speech,
+            speech=self._file_speech,
             config=self._config.file_render,
             style_config=self._config.tts.style,
         )
@@ -465,7 +483,23 @@ class SpeakerAgent:
         self._finalized_runs: dict[str, None] = {}
 
     def _should_listen_to_gateway(self) -> bool:
-        return bool(self._config.enabled or self._config.emoji_display.enabled)
+        return self._provider == "openclaw" and bool(
+            self._config.enabled or self._config.emoji_display.enabled
+        )
+
+    async def _on_reply(self, event: Event) -> None:
+        if (not self._running or event.topic != self._reply_topic
+                or event.payload.get("provider") != self._provider):
+            return
+        text = str(event.payload.get("text") or "").strip()
+        if not text or not (self._config.enabled or self._config.emoji_display.enabled):
+            return
+        run_id = event.payload["run_id"]
+        # The CLI yields one final reply. Reuse playback, style and emoji handling.
+        router = ChatSpeechRouter(self._config.gateway, self._config.speaker.streaming)
+        for segment in router.route_final_text(run_id, text).segments:
+            self._playback.enqueue(segment)
+        self._playback.finish_run(run_id)
 
     def _remember_finalized_run(self, run_id: str) -> None:
         normalized = str(run_id or "").strip()
@@ -488,6 +522,8 @@ class SpeakerAgent:
         await self._file_renderer.start()
         if self._config.enabled:
             await _start_speech_engine(self._speech)
+        if self._provider == "codex":
+            self._bus.subscribe(self._reply_topic, self._on_reply)
         if self._should_listen_to_gateway():
             self._ensure_gateway_task()
         log.info("SpeakerAgent: started (enabled=%s)", self._config.enabled)
@@ -497,8 +533,12 @@ class SpeakerAgent:
             return
         self._running = False
         self._config.enabled = False
+        if self._provider == "codex":
+            self._bus.unsubscribe(self._reply_topic, self._on_reply)
         await self._stop_gateway_task()
         await self._file_renderer.close()
+        if self._file_speech is not self._speech:
+            await _close_speech_engine(self._file_speech)
         await self._playback.close()
         log.info("SpeakerAgent: stopped")
 
@@ -556,12 +596,13 @@ class SpeakerAgent:
         return {
             "running": self._running,
             "enabled": bool(self._config.enabled),
-            "connected": self._connected,
+            "provider": self._provider,
+            "connected": self._connected if self._provider == "openclaw" else None,
             "mode": self._config.speaker.mode,
             "tts_mode": self._config.speaker.tts_mode,
             "tts_backend": self._config.tts.backend,
-            "session_key": self._config.gateway.session_key,
-            "gateway_url": self._config.gateway.url,
+            "session_key": self._config.gateway.session_key if self._provider == "openclaw" else None,
+            "gateway_url": self._config.gateway.url if self._provider == "openclaw" else None,
             "last_error": self._last_error or None,
             "changed_at": self._enabled_changed_at,
             "source": self._enabled_source,
@@ -602,6 +643,8 @@ class SpeakerAgent:
             log.warning("SpeakerAgent: failed to persist runtime state: %s", exc)
 
     def _ensure_gateway_task(self) -> None:
+        if not self._should_listen_to_gateway():
+            return
         if self._gateway_task and not self._gateway_task.done():
             return
         self._gateway_task = asyncio.create_task(self._run_forever(), name="Speaker.gateway")

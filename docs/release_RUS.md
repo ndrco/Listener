@@ -1,64 +1,75 @@
-# Рабочий процесс выпуска
+# Проверки перед выпуском Listener
 
-[English version](release.md)
+[English version](release.md) · [Установка и обновление](../INSTALL_RUS.md)
 
-Используйте этот контрольный список перед публикацией выпуска Listener.
+## Состав выпуска
 
-## Чистота репозитория
+- Проверь `git status --short` и `git diff --cached --check`. Просмотри список
+  файлов в `git diff --cached --stat`. Веса, аудио, журналы CLI, ссылки на
+  просмотр, локальные токены, рабочие отчёты, содержимое `state/` кроме
+  `.gitkeep` и резервные копии остаются на машине.
+- Сверь значения в [config/config.json](../config/config.json) с README,
+  инструкциями установки и справочниками на обоих языках. Отдельно проверь
+  провайдера, имена ассистента, длительность пауз и профили Python.
+- Для заметок к выпуску зафиксируй изменения относительно предыдущего тега.
+  При переходе с Whisper укажи новый снимок GigaAM, совместимость старых
+  конфигураций с OpenClaw и явный выбор провайдера для новых установок.
 
-- `git status --short` содержит только преднамеренные изменения выпуска.
-- Никакие веса моделей, `.venv`, кэши, локальные `.openclaw` или пути, специфичные для
-  машины, не отслеживаются.
-- `README.md`, `INSTALL.md`, `docs/audio.md`, `docs/stt.md` и `docs/openclaw.md`
-  описывают текущее поведение.
-- `LICENSE` присутствует.
+## Автоматические проверки
 
-## Проверка
-
-```bash
-. .venv/bin/activate
-python -m py_compile main.py agents/control_agent.py agents/openclaw_input_agent.py \
-  agents/speaker_agent.py agents/speech_gate_agent.py audio/ducking.py \
-  llm/speech_gate.py speaker/*.py utils/listenerctl.py
-python -m pytest -q
-```
-
-Ручная smoke-проверка:
+Из корня чистой рабочей копии с подготовленным окружением Python 3.12
+для CPU выполни команды без запуска микрофона.
 
 ```bash
-.venv/bin/python main.py
-curl -s http://127.0.0.1:18790/ | jq
-.venv/bin/python utils/listenerctl.py speech-gate set-mode chatty --ttl 10
-.venv/bin/python utils/listenerctl.py speech-gate status
-.venv/bin/python utils/listenerctl.py speaker status
-.venv/bin/python utils/listenerctl.py speaker off
-.venv/bin/python utils/listenerctl.py speaker on
+.venv/bin/python -m utils.doctor --system
+.venv/bin/python -m pip install -r requirements.txt -r requirements-test.txt
+.venv/bin/python -m pip check
+.venv/bin/python -m pytest -q
 ```
 
-## Следующий тег
+[GitHub Actions](../.github/workflows/tests.yml) проверяет pull request и
+отправку в `main` в контейнерах Ubuntu 24.04 и 26.04. В обоих случаях
+используется профиль CPU без `faster-whisper`, `ctranslate2` и `openai-whisper`.
+Для изменений CUDA или VoxCPM2 повтори проверки в соответствующем отдельном
+[окружении](../INSTALL_RUS.md#2-python-312-и-профили). Зафиксируй, где
+проверялся реальный вывод звука и где использовались тестовые замены.
+
+## Проверка на машине с микрофоном
+
+1. Подготовь модели и выполни `.venv/bin/python -m utils.gigaam_model --check`
+   и `.venv/bin/python -m utils.doctor`. Проверь результат каждой команды.
+2. При остановленном Listener проведи [локальную проверку пауз](audio_RUS.md#проверка-пауз).
+   Убедись, что в тесте с короткой паузой фраза осталась целой и нет потерь
+   очереди. Закрой тест перед запуском основного процесса.
+3. Проверь выбранный маршрут. В `local` нет запросов к ассистенту.
+   В `codex` проведи [два связанных запроса](codex_RUS.md#первый-разговор)
+   с тестовым текстом. Проверь ответ, озвучку и обновление истории в браузере.
+   Команда «Кодекс, стоп» должна прервать ответ, а следующая фраза — пройти.
+4. Из другого терминала проверь состояние. Убедись, что в `ready --json`
+   компоненты готовы, а в режиме `codex` показан `codex_input`.
+
+   ```bash
+   .venv/bin/python utils/listenerctl.py health
+   .venv/bin/python utils/listenerctl.py ready --json
+   .venv/bin/python utils/listenerctl.py status
+   .venv/bin/python utils/listenerctl.py speaker status
+   ```
+
+5. После перезапуска Listener проверь начало нового разговора Codex и доступ
+   к предыдущему. Верни исходные настройки режима и озвучки.
+6. По мере доступности проверь [службу](service_RUS.md), [рендер WAV](neural-tts_RUS.md)
+   и [OpenClaw](openclaw_RUS.md) с реальным шлюзом. Укажи в отчёте, какие
+   интеграции не проверялись. Модульные тесты шлюза работают без OpenClaw.
+
+## Публикация
+
+Проверь коммит, прошедший проверки, и согласованную версию в
+[speaker/__init__.py](../speaker/__init__.py). Посмотри существующие теги
+через `git tag --sort=-v:refname`. Когда выпуск утверждён, задай `TAG`
+с новым именем и `COMMIT` с полным хешем проверенного коммита.
+Публикуй только этот тег.
 
 ```bash
-git tag -a v0.2.7 -m "Listener v0.2.7"
-git push origin main --tags
+git tag -a "${TAG:?}" "${COMMIT:?}" -m "Listener $TAG" &&
+  git push origin "refs/tags/$TAG"
 ```
-
-Предлагаемое название выпуска:
-
-```text
-Listener v0.2.7 - OpenClaw gateway v4 and emoji display while speaker is off
-```
-
-Предлагаемые примечания к выпуску:
-
-- Клиенты WebSocket Listener для OpenClaw обновлены для протокола шлюза v4 — как при
-  пересылке входных фраз, так и при чтении истории и событий Speaker.
-- Отображение emoji продолжает работать даже при отключённых голосовых ответах, поэтому
-  emoji по-прежнему могут выводиться на внешний дисплей, пока локальный TTS
-  остается выключенным.
-- Добавлен fallback только для loopback-подключения, читающий локальный токен шлюза
-  OpenClaw; это устраняет ошибку `device identity required` в WebSocket-клиенте Listener.
-- В шаблон systemd Listener явно добавлен `/home/re/.local/bin` в `PATH`, чтобы
-  резервный CLI-вызов при необходимости находил `openclaw`.
-- Расширено покрытие регрессионными тестами совместимости с Gateway v4 и отображения
-  emoji при `speaker.enabled=false`.
-- Версия среды выполнения изменена на `0.2.7`.

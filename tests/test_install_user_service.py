@@ -11,27 +11,20 @@ from utils.install_user_service import build_unit_text  # noqa: E402
 
 
 def test_build_unit_text_rewrites_template_project_root(tmp_path):
-    template = tmp_path / "listener.service"
-    template.write_text(
-        "\n".join(
-            [
-                "WorkingDirectory=/home/re/src/Listener",
-                "ExecStart=/home/re/src/Listener/.venv/bin/python /home/re/src/Listener/main.py",
-                "ExecReload=/home/re/src/Listener/.venv/bin/python /home/re/src/Listener/utils/listenerctl.py speech_gate_reset --reason systemd-reload",
-                "ExecStop=-/home/re/src/Listener/.venv/bin/python /home/re/src/Listener/utils/listenerctl.py stop --reason systemd",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
     project_root = tmp_path / "My Listener"
+    unit_text = build_unit_text(project_root)
 
-    unit_text = build_unit_text(project_root, template_path=template)
-
-    assert "/home/re/src/Listener" not in unit_text
+    assert "@PROJECT_ROOT@" not in unit_text
     assert f"WorkingDirectory={project_root.resolve()}" in unit_text
-    assert f"{project_root.resolve()}/main.py" in unit_text
-    assert f"{project_root.resolve()}/utils/listenerctl.py" in unit_text
-    assert "ExecReload=" in unit_text
+    assert f'ExecStart="{project_root}/.venv/bin/python" "{project_root}/main.py"' in unit_text
+    assert f'ExecStop=-"{project_root}/.venv/bin/python"' in unit_text
     assert "speech_gate_reset --reason systemd-reload" in unit_text
-    assert "ExecStop=-" in unit_text
+    assert "Environment=PATH=%h/.local/bin:" in unit_text
+    assert "After=default.target" not in unit_text
+    assert "WantedBy=default.target" in unit_text
+
+
+def test_unit_escapes_systemd_specifiers(tmp_path):
+    text = build_unit_text(tmp_path / "100% Listener")
+    assert "100%% Listener" in text
+    assert "PATH=%h/" in text

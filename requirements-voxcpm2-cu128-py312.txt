@@ -1,0 +1,4 @@
+# Optional neural speech synthesis for NVIDIA, Python 3.12 / Linux x86-64.
+-r requirements-cu128-py312.txt
+torchcodec @ https://download.pytorch.org/whl/cpu/torchcodec-0.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
+voxcpm==2.0.3

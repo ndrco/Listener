@@ -1,16 +1,15 @@
 [Unit]
 Description=Listener voice runtime
-After=default.target network-online.target
-Wants=network-online.target
+After=pipewire.service pipewire-pulse.service wireplumber.service
 
 [Service]
 Type=simple
-WorkingDirectory=/home/re/src/Listener
+WorkingDirectory=@PROJECT_ROOT@
 Environment=PYTHONUNBUFFERED=1
-Environment=PATH=/home/re/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/home/re/src/Listener/.venv/bin/python /home/re/src/Listener/main.py
-ExecReload=/home/re/src/Listener/.venv/bin/python /home/re/src/Listener/utils/listenerctl.py speech_gate_reset --reason systemd-reload
-ExecStop=-/home/re/src/Listener/.venv/bin/python /home/re/src/Listener/utils/listenerctl.py stop --reason systemd
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart="@PROJECT_ROOT@/.venv/bin/python" "@PROJECT_ROOT@/main.py"
+ExecReload="@PROJECT_ROOT@/.venv/bin/python" "@PROJECT_ROOT@/utils/listenerctl.py" speech_gate_reset --reason systemd-reload
+ExecStop=-"@PROJECT_ROOT@/.venv/bin/python" "@PROJECT_ROOT@/utils/listenerctl.py" stop --reason systemd
 Restart=on-failure
 RestartSec=2
 TimeoutStartSec=30

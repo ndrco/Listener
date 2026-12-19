@@ -120,3 +120,38 @@ def test_microphone_stream_stop_iteration_after_close():
             await mic.__anext__()
 
     asyncio.run(runner())
+
+
+@pytest.mark.asyncio
+async def test_failed_start_is_only_accepted_after_live_callback(monkeypatch):
+    module = FakeSoundDeviceModule()
+
+    def failed_start(stream):
+        raise RuntimeError("no device")
+
+    monkeypatch.setattr(FakeInputStream, "start", failed_start)
+    with pytest.raises(RuntimeError, match="no device"):
+        async with MicrophoneStream(sounddevice_module=module):
+            pytest.fail("start failure was ignored")
+    assert module.instances[-1].closed
+
+    def already_started(stream):
+        stream.active = True
+        stream.emit(np.zeros((8, 1), dtype=np.int16))
+        raise RuntimeError("already streaming")
+
+    monkeypatch.setattr(FakeInputStream, "start", already_started)
+    async with MicrophoneStream(sounddevice_module=module, bus=DummyBus()) as mic:
+        assert await anext(mic) == bytes(16)
+
+
+@pytest.mark.asyncio
+async def test_no_first_frame_and_full_queue_on_close():
+    module = FakeSoundDeviceModule()
+    async with MicrophoneStream(sounddevice_module=module, queue_maxsize=1) as mic:
+        with pytest.raises(TimeoutError, match="initial frame"):
+            await mic.wait_for_frame(timeout=.01)
+        module.instances[-1].emit(np.zeros(16, dtype=np.int16))
+        await mic.wait_for_frame(timeout=1)
+        await asyncio.wait_for(mic.stop(), timeout=1)
+    assert module.instances[-1].closed

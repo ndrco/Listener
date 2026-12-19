@@ -1,0 +1,5 @@
+# Listener with GigaAM and Piper, CUDA 12.8 (Python 3.12)
+--extra-index-url https://download.pytorch.org/whl/cu128
+-r requirements-base.txt
+torch==2.11.0+cu128
+torchaudio==2.11.0+cu128

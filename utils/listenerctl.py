@@ -243,14 +243,15 @@ def format_speech_gate_status(speech_gate: dict[str, Any]) -> str:
 def format_speaker_status(speaker: dict[str, Any]) -> str:
     enabled = "on" if bool(speaker.get("enabled")) else "off"
     running = "running" if bool(speaker.get("running")) else "stopped"
+    provider = speaker.get("provider", "openclaw")
     connected = "connected" if bool(speaker.get("connected")) else "disconnected"
     playback = speaker.get("playback") if isinstance(speaker.get("playback"), dict) else {}
     parts = [
         f"speaker={enabled}",
         f"agent={running}",
-        f"gateway={connected}",
+        f"gateway={connected}" if provider == "openclaw" else f"provider={provider}",
         f"mode={speaker.get('mode', 'unknown')}",
-        f"session={speaker.get('session_key', '-')}",
+        f"session={speaker.get('session_key') or '-'}",
         f"queue={playback.get('queue_size', 0)}",
     ]
     current = playback.get("current")

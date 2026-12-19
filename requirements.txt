@@ -1,13 +1,5 @@
-﻿# Core runtime dependencies for Listener
---extra-index-url https://download.pytorch.org/whl/cu128
-
-numpy==1.26.4
-rutextnorm==2.1.0
-sounddevice==0.5.1
-webrtcvad==2.0.10
-torch==2.11.0+cu128
-faster-whisper==1.0.3
-nvidia-cublas-cu12==12.8.4.1
-nvidia-cudnn-cu12==9.19.0.56
-transformers==4.41.2
-websockets>=10,<13
+# Listener with GigaAM and Piper, CPU (Python 3.12)
+--extra-index-url https://download.pytorch.org/whl/cpu
+-r requirements-base.txt
+torch==2.11.0+cpu
+torchaudio==2.11.0+cpu
