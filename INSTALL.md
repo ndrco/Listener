@@ -2,136 +2,131 @@
 
 [Русская версия](INSTALL_RUS.md)
 
-This guide covers a fresh Linux setup for Listener and the optional OpenClaw
-integration. Windows is supported through the sample config in
-`config/config.windows.example.json`, but Linux PipeWire/PulseAudio is the
-primary tested path.
+This guide targets Linux, PipeWire and Python 3.12 with Codex CLI for voice
+conversations. Section 3 also covers local-only use. Section 7 is specific to
+OpenClaw installations. For Windows see `config/config.windows.example.json`.
 
-## 1. System Requirements
+## 1. System packages
 
-- Python 3.12
-- PortAudio runtime and headers
-- PipeWire or PulseAudio for Linux loopback/AEC
-- `pactl` for device/source diagnostics
-- Optional: NVIDIA driver with CUDA 12.8-compatible PyTorch for GPU STT
-- Optional: OpenClaw CLI in `PATH`
-- `pacat` (from `pulseaudio-utils`) or `pw-cat` (from `pipewire-bin`) for
-  crash-isolated neural TTS playback
-- Optional: `paplay` playback command for Piper WAV playback
-
-Ubuntu/Debian packages:
+Keep the distribution's PipeWire. Install the audio libraries and WebRTC VAD build tools.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y python3.12-venv python3-pip \
-  libportaudio2 portaudio19-dev pulseaudio-utils pipewire-bin jq
+sudo apt-get install -y build-essential libportaudio2 libsndfile1 pulseaudio-utils \
+  pipewire-bin ffmpeg ca-certificates jq
 ```
 
-## 2. Clone and Create `.venv`
+The `sounddevice` wheel uses `libportaudio2`. Install `portaudio19-dev` if a source
+build requests `portaudio.h`.
+
+## 2. Python 3.12 and runtime profiles
+
+Run the commands from the Listener checkout. Choose one environment setup.
+On Ubuntu 24.04 use the system Python 3.12.
 
 ```bash
-git clone <repository-url>
-cd Listener
-python3.12 -m venv .venv
-. .venv/bin/activate
+sudo apt-get install -y python3.12-venv python3.12-dev
+python3.12 -m venv .venv-py312-v1
+```
+
+On Kubuntu 26.04 use [uv](https://docs.astral.sh/uv/guides/install-python/).
+This also works on Ubuntu 24.04 and leaves `/usr/bin/python3` unchanged.
+
+```bash
+export UV_PYTHON_INSTALL_DIR="$PWD/.venv-python"
+uv python install 3.12 --no-bin
+uv venv --seed --python 3.12 --managed-python .venv-py312-v1
+```
+
+Choose one profile. All include GigaAM, SpeechGate, LiveKit, Piper and `rutextnorm`.
+Use `python -m pip` for the packages. With `uv pip` the extra Torch index can hide the
+required `setuptools` version on PyPI.
+
+| Runtime | Requirements file |
+| --- | --- |
+| CPU | `requirements.txt` |
+| NVIDIA CUDA 12.8 | `requirements-cu128-py312.txt` |
+| NVIDIA CUDA 12.8 + VoxCPM2 | `requirements-voxcpm2-cu128-py312.txt` |
+
+```bash
+. .venv-py312-v1/bin/activate
+python -m utils.doctor --system
 python -m pip install --upgrade pip
+profile=requirements.txt
+python -m pip install -r "$profile" -r requirements-test.txt
+python -m pip check
+python -m pytest -q
 ```
 
-Install dependencies:
+The example chooses CPU. For NVIDIA change `profile` to the matching file above.
+Only tests require `requirements-test.txt`. After the checks pass on a fresh install,
+run `ln -s .venv-py312-v1 .venv`. Piper and the service use this link.
+For upgrades build in a new final directory, record `readlink .venv` and stop the
+service before switching. If `.venv` is already a symlink, use
+`ln -sfn .venv-py312-v2 .venv`. Restore the recorded target the same way to roll back.
+Back up any existing real `.venv` directory separately.
+
+## 3. Local models and checks
 
 ```bash
-pip install -r requirements.txt
-pip install -r requirements-optional.txt
-```
-
-The default `requirements.txt` is tuned for CUDA 12.8 PyTorch. On a CPU-only
-machine you can still run the audio pipeline, but set STT and speech-gate model
-devices to `cpu` in `config/config.json`.
-
-`requirements-optional.txt` now also installs `piper-tts`, which is used by the
-integrated Speaker when spoken replies are enabled.
-
-The main `requirements.txt` also installs `rutextnorm`. Listener uses it for
-narrow Russian numeric normalization before Piper, VoxCPM2, or CosyVoice3; do
-not install it separately into the isolated neural-model environments.
-
-## 3. Models
-
-Model weights are intentionally not tracked in git. The default config expects:
-
-- Silero VAD: `models/silero_vad_v6.jit`
-- Speech-gate classifier: `models/directed-ruElectra-small-fp16`
-- Whisper cache/root: `models/whisper`
-
-Download Silero VAD:
-
-```bash
+.venv/bin/python -m utils.gigaam_model
+.venv/bin/python -m utils.gigaam_model --check
 .venv/bin/python utils/silero_vad_model_downloader.py
 ```
 
-For Whisper, either:
+The first command downloads missing files for a pinned
+[GigaAM Multilingual v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2)
+revision to `models/gigaam-multilingual-v2`. The offline check verifies the SHA-256
+of code and weights. To share files with another application set `audio.stt.model_path`
+to an absolute directory. Each process uses its own Python environment and memory.
+By default Listener loads local files, selects CUDA when available and retries a
+segment on CPU if CUDA runs out of memory. On CPU hosts set `speech_gate.model.device`
+to `cpu`.
 
-- place a compatible local snapshot under `models/whisper`;
-- set `audio.stt.local_files_only=false` for the first model download;
-- or temporarily set `audio.stt.enabled=false` while testing the rest of the app.
+Place the classifier and tokenizer under `models/directed-ruElectra-small-fp16/`.
+Piper needs `models/ru_RU-irina-medium.onnx` and `models/ru_RU-irina-medium.onnx.json`.
+Disable `speaker.enabled` temporarily if the voice is unavailable. To render files
+while Piper handles live replies, install the VoxCPM2 profile and set
+`speaker.file_render.backend="voxcpm2"`. See the [synthesis guide](docs/neural-tts.md)
+for model and reference paths. The old CosyVoice3 profile
+`requirements-unified-cu128-py312.txt` still requires `openai-whisper`.
 
-For Speaker, place a Piper model and its JSON sidecar at
-`models/ru_RU-irina-medium.onnx{,.json}`. The default command uses Piper from
-Listener's own `.venv`. If the model is not ready, disable Speaker for the first run:
+### Choose the assistant
 
-```json
-{
-  "speaker": {
-    "enabled": false
-  }
-}
-```
-
-For the optional VoxCPM2 or Fun-CosyVoice3-0.5B backends, install the tested
-unified Python 3.12 profile instead of the two commands above:
+The checked-in `config/config.json` selects `assistant.provider="codex"`.
+Install [Codex CLI](https://developers.openai.com/codex/cli/) and run these checks
+under the same user account as Listener
 
 ```bash
-pip install -r requirements-unified-cu128-py312.txt
+codex --version
+codex login status
+.venv/bin/python -m utils.doctor
 ```
 
-Both models keep their own persistent worker process but use Listener's Python
-environment by default. Put their assets under `models/tts/` and reference WAV
-files under `references/`; the default config needs no machine-specific TTS
-paths. The complete installation, sizing, and rollback guide is
-[docs/neural-tts.md](docs/neural-tts.md).
+If signed out, run `codex login` and choose ChatGPT. Set `assistant.codex_command`
+to an absolute executable path if needed for systemd. Tested with CLI 0.146.0.
+The diagnostic checks local login, dependencies, models, write access to `state/`
+and the audio server without recording or sending model prompts. Errors return 1.
 
-If you want a self-contained Listener setup, use the Listener virtualenv as the
-Piper entrypoint:
+- **`codex`** forwards accepted text via stdin to [`codex exec`](https://learn.chatgpt.com/docs/non-interactive-mode).
+  The first turn creates a dedicated conversation. Subsequent turns resume its
+  exact ID until Listener restarts. The CLI may save history to disk. The current
+  IDE chat is independent. Select `local` before starting capture to disable forwarding.
+- **`local`** keeps recognition, SpeechGate and the local API available without
+  forwarding phrases to an assistant. File rendering depends on the TTS settings.
+- **`openclaw`** uses the integration in section 7. Older configurations without
+  an `assistant` section retain their original routing.
 
-```json
-{
-  "speaker": {
-    "enabled": true,
-    "piper": {
-      "command": ".venv/bin/python3",
-      "model": "/absolute/path/to/voice-model.onnx"
-    }
-  }
-}
-```
-
-For a CPU-only first run, use:
-
-```json
-{
-  "speech_gate": {
-    "model": {
-      "device": "cpu"
-    }
-  },
-  "audio": {
-    "stt": {
-      "device": "cpu",
-      "compute_type": "int8"
-    }
-  }
-}
-```
+Listener runs the CLI in a temporary directory in `read-only` mode, ignoring the
+user `config.toml`. It disables shell commands, shell snapshots, web search, apps,
+plugins and hooks for each voice turn to reduce startup time. These settings apply
+only to CLI processes launched by Listener. In `normal` mode, SpeechGate can forward
+phrases without a wake word. By default it also accepts follow-up speech during
+the 10 seconds after an accepted request. `assistant.timeout_s` defaults
+to 120. Only the final answer reaches `llm/assistant_reply`. Saying “Кодекс, стоп”
+interrupts the local process, clears the queue and stops playback. Muting replies
+leaves forwarding enabled. Failed turns are never automatically resubmitted or
+routed to another provider.
 
 ## 4. Audio Devices
 
@@ -214,7 +209,7 @@ Check Speaker runtime state:
 ## 6. Install As A Service
 
 Run Listener manually once before installing it as a service. This makes audio
-device, model, and OpenClaw configuration errors much easier to see directly in
+device, model, and assistant configuration errors much easier to see directly in
 the terminal.
 
 After the manual smoke test works, install a Linux `systemd --user` service for
@@ -252,51 +247,7 @@ Runtime mode changes are saved in `state/runtime_state.json` on the installed
 machine. Fresh releases do not include this file, so a new installation starts
 from `config/config.json`.
 
-### Optional PipeWire runtime upgrade on Ubuntu 24.04
-
-Ubuntu 24.04 (Noble) currently keeps PipeWire `1.0.5` in its supported apt
-repositories. Listener does not require a distribution upgrade to contain an
-audio-driver crash: neural PCM and indicator playback are already isolated in
-`pacat`/`pw-cat` child processes. The production host nevertheless runs the
-official upstream PipeWire `1.6.8` tag (`b741e0c74f5436f0c925f7741140db0efd32cf4e`)
-as a versioned, user-local runtime:
-
-```text
-~/.local/opt/pipewire-1.6.8
-~/.config/systemd/user/pipewire.service.d/10-local-1.6.8.conf
-~/.config/systemd/user/pipewire-pulse.service.d/10-local-1.6.8.conf
-```
-
-The build contains the daemon, Pulse protocol, ALSA/udev SPA modules, D-Bus and
-RTKit support. The system `wireplumber` remains the session manager. The Ubuntu
-`1.0.5` packages under `/usr` are intentionally retained as a rollback; the
-running server version, rather than `/usr/bin/pipewire --version`, is
-authoritative:
-
-```bash
-pw-cli info 0 | grep 'version:'
-pactl info | grep 'Server Name'
-systemctl --user show pipewire.service pipewire-pulse.service wireplumber.service \
-  -p Id -p MainPID -p ActiveState -p NRestarts
-```
-
-To roll back without removing either installation:
-
-```bash
-systemctl --user stop listener.service
-mv ~/.config/systemd/user/pipewire.service.d/10-local-1.6.8.conf \
-  ~/.config/systemd/user/pipewire.service.d/10-local-1.6.8.conf.disabled
-mv ~/.config/systemd/user/pipewire-pulse.service.d/10-local-1.6.8.conf \
-  ~/.config/systemd/user/pipewire-pulse.service.d/10-local-1.6.8.conf.disabled
-systemctl --user daemon-reload
-systemctl --user restart pipewire.service wireplumber.service pipewire-pulse.service
-systemctl --user start listener.service
-```
-
-After any PipeWire daemon restart, long-running desktop clients such as
-EasyEffects may need a restart before their virtual sink and source reappear.
-
-## 7. OpenClaw Integration
+## 7. Optional OpenClaw integration
 
 Listener sends accepted phrases to OpenClaw through:
 
@@ -308,6 +259,7 @@ Minimal config:
 
 ```json
 {
+  "assistant": {"provider": "openclaw"},
   "openclaw": {
     "enabled": true,
     "command": "openclaw",
@@ -390,6 +342,7 @@ Spoken replies also depend on OpenClaw Gateway chat events. A healthy state is:
 
 ```bash
 . .venv/bin/activate
+python -m pip install -r requirements-test.txt
 python -m pytest -q
 ```
 

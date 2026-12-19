@@ -11,30 +11,37 @@ default remains Piper.
 
 This is an optional installation. Complete the base setup in
 [`INSTALL.md`](../INSTALL.md) first.
-For an existing production installation, follow the staged
-[unified-environment migration runbook](unified-tts-migration.md).
 
 ## Recommended environment layout
 
-Listener, VoxCPM2, and CosyVoice3 can use one Python 3.12 environment. This is
-the recommended profile for the tested RTX 5080 host:
+Use Piper for local replies. For WAV output through the API choose
+`requirements-voxcpm2-cu128-py312.txt`. Listener and the VoxCPM2 worker share
+Python 3.12, Torch 2.11 for CUDA 12.8 and Transformers 4.51.3. Provide
+`models/tts/voxcpm2/model/` and `references/voxcpm2/Nata.wav`.
+Merge these fields into your existing `speaker` configuration
 
-| Process | Python | Important tested pins |
-| --- | --- | --- |
-| Listener | 3.12 | Torch 2.11/cu128, Transformers 4.51, NumPy 1.26 |
-| VoxCPM2 worker | same interpreter | `voxcpm` 2.0.3, CPU TorchCodec 0.15 |
-| CosyVoice3 worker | same interpreter | ONNX Runtime GPU 1.22, ModelScope 1.22 |
+```json
+{
+  "speaker": {
+    "tts_mode": "persistent",
+    "tts": {"backend": "piper"},
+    "file_render": {"enabled": true, "backend": "voxcpm2"}
+  }
+}
+```
 
-The models still run in separate persistent child processes. Process isolation
-keeps cancellation, crash recovery, and Piper fallback intact, but both workers
-now inherit Listener's `sys.executable` unless an explicit `python` path is set.
-Listener starts only the selected backend, so the unified installation does not
-load both models into VRAM.
+The first file request starts a separate VoxCPM2 worker. Budget memory for both
+the worker and GigaAM. To test synthesis on CPU, set `device="cpu"`,
+`optimize=false` and `warmup=false` in `speaker.voxcpm2`. Inspect
+`GET /speaker/status` and submit a test job with `POST /tts/files`.
+`file_render.available` indicates support for the requested mode. Completing
+a WAV job also verifies that the weights load.
 
-The important compatibility choices are `modelscope==1.22.0` (required by
-VoxCPM2), `transformers==4.51.3`, and the CPU-only TorchCodec wheel. The CPU
-wheel only decodes reference audio; CUDA inference remains unchanged. Separate
-legacy environments remain supported through explicit `python` fields.
+The default `speaker.file_render.backend="shared"` reuses a persistent neural
+worker for playback and files. With Piper alone `file_render.available=false`.
+If VoxCPM2 already handles playback, its worker renders the WAV as well.
+The legacy CosyVoice3 setup still needs `openai-whisper` for audio features
+and tokenization. Keep that environment separate for rollback.
 
 ## Hardware and storage overhead
 
@@ -105,18 +112,18 @@ The variables are conveniences for installation only. Paths in JSON may be
 absolute or relative to the Listener project root; shell variables are not
 expanded in `config.json`.
 
-## Install the unified Python 3.12 environment
+## Install the Python 3.12 VoxCPM2 profile
 
-For a new installation, create Listener's environment and install the unified
-profile instead of the two legacy requirement files:
+Create a new environment and choose the CUDA profile with VoxCPM2 in the
+[installation guide](../INSTALL.md). After switching `.venv`, check the setup
 
 ```bash
-cd "$LISTENER_ROOT"
-python3.12 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements-unified-cu128-py312.txt
 .venv/bin/python -m pip check
+.venv/bin/python -m utils.doctor
 ```
+
+For CosyVoice3, the [legacy migration guide](unified-tts-migration.md) covers
+`requirements-unified-cu128-py312.txt`.
 
 Do not replace the CPU-only TorchCodec URL with the default wheel. TorchCodec
 0.15's default wheel looked for `libnvrtc.so.13` on the tested CUDA 12.8 host.
@@ -424,8 +431,8 @@ segment instead.
 
 ## Render WAV files without another TTS process
 
-When Listener is already running with `tts_mode="persistent"` and the selected
-backend is `voxcpm2` or `cosyvoice3`, its control API can queue file-render jobs:
+In `shared` mode, the persistent VoxCPM2 or CosyVoice3 worker accepts file jobs
+via the API. The same commands work with a dedicated VoxCPM2 worker and Piper.
 
 ```bash
 .venv/bin/python utils/listenerctl.py tts-file render \
@@ -461,8 +468,7 @@ is in memory, only the newest `max_completed_jobs` terminal entries are kept,
 and all entries are cleared by a Listener restart. Completed WAV files remain
 until the user removes or archives them.
 
-This path shares the existing `NeuralWorkerClient`; it does not spawn another
-VoxCPM2/CosyVoice3 worker and adds no second copy of the model in RAM or VRAM.
+In `shared` mode, the existing `NeuralWorkerClient` uses one copy of the model.
 If the worker was still lazy, the first job pays the normal model load/warm-up
 cost. Disk use for mono PCM16 is approximately 2.75 MiB/min at CosyVoice3's
 24 kHz or 5.49 MiB/min at VoxCPM2's 48 kHz, plus a 44-byte WAV header.
@@ -531,7 +537,7 @@ unchanged, as do expressions inside protected code spans.
 
 CosyVoice3 still calls its tokenizer directly, so the stock English WeText
 frontend is not applied afterward. `rutextnorm` is installed in Listener's main
-environment through `requirements.txt`; model-specific isolated environments do
+environment through `requirements-base.txt`. Model-specific isolated environments do
 not need it. When normalization is enabled, a missing package is an engine
 creation error; an unexpected per-request normalization error fails open to the
 original text. Disable the feature with `tts.normalize_numbers=false` or

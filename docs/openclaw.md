@@ -25,6 +25,7 @@ Enable OpenClaw in `config/config.json`:
 
 ```json
 {
+  "assistant": {"provider": "openclaw"},
   "openclaw": {
     "enabled": true,
     "command": "openclaw",
@@ -124,7 +125,7 @@ Supported modes:
 - `standby` - all phrases are blocked; TTL is required.
 
 `chatty` and other temporary modes are evaluated by STT segment start time, so a
-phrase that started inside a TTL window still uses that mode even if Whisper
+phrase that started inside a TTL window still uses that mode even if GigaAM
 finishes after the TTL expires.
 
 ## Speaker Runtime

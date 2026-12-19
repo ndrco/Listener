@@ -1,15 +1,6 @@
-# Unified Listener + Piper + VoxCPM2 + CosyVoice3 environment.
-# Tested with Python 3.12.3 and an NVIDIA CUDA 12.8-capable driver.
--r requirements.txt
--r requirements-optional.txt
-
-setuptools==80.9.0
-torchaudio==2.11.0+cu128
-# Audio decoding stays on CPU; STT and TTS inference still use CUDA.
-# The default 0.15.0 wheel currently expects CUDA 13 (libnvrtc.so.13).
-torchcodec @ https://download.pytorch.org/whl/cpu/torchcodec-0.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
-voxcpm==2.0.3
-onnxruntime-gpu==1.22.0
+# Legacy CosyVoice3 compatibility profile. It still imports openai-whisper.
+# For the Whisper-free NVIDIA runtime use requirements-voxcpm2-cu128-py312.txt.
+-r requirements-voxcpm2-cu128-py312.txt
 
 # CosyVoice3 runtime dependencies compatible with VoxCPM2's Transformers floor.
 conformer==0.3.2

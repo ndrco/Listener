@@ -1736,3 +1736,51 @@ def test_windows_processor_resamples_to_output_rate():
 
     assert processed_pcm.size == expected_pcm.size
     np.testing.assert_array_equal(processed_pcm, expected_pcm)
+
+
+@pytest.mark.asyncio
+async def test_pulse_default_monitor_recovers_without_using_another_output(monkeypatch):
+    from audio.processing import windows_processing
+
+    install_fake_aec(monkeypatch)
+    monkeypatch.setattr(windows_processing.platform, "system", lambda: "Linux")
+    config = make_processing_cfg(vad={"enabled": False})
+    config.aec.enabled = True
+    config.aec.playback_source = "loopback"
+    config.aec.loopback_source_name = "@DEFAULT_MONITOR@"
+    proc = AudioProcessor(config=config, bus=DummyBus(), publish_only=True)
+    sink = "missing"
+    streams = []
+
+    class Stream:
+        def __init__(self, source_name, **kwargs):
+            self.source_name = source_name
+            self.active = True
+            self.closed = False
+            streams.append(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(proc, "_run_pactl", lambda *args: sink)
+    monkeypatch.setattr(proc, "_query_pulse_sources", lambda: [
+        {"name": name + ".monitor", "is_monitor": True} for name in ("one", "two")
+    ])
+    monkeypatch.setattr(proc, "_create_pulse_loopback_stream", Stream)
+    monkeypatch.setattr(proc, "_load_sounddevice_backend", lambda: pytest.fail("wrong monitor"))
+    async with proc:
+        assert proc.aec_status() == "monitor_unavailable" and not streams
+        sink = "two"
+        await proc._refresh_pulse()
+        assert proc.aec_status() == "started" and streams[0].source_name == "two.monitor"
+        streams[0].active = False
+        await proc._refresh_pulse()
+        assert streams[0].closed and len(streams) == 2
+        sink = "one"
+        await proc._refresh_pulse()
+        assert streams[1].closed and streams[2].source_name == "one.monitor"
+        await proc.submit(bytes(960))
+        await asyncio.sleep(.01)
+        assert proc._output_queue.empty()
+    assert all(stream.closed for stream in streams)
+    assert proc._pulse_watch is None

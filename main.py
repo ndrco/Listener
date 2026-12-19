@@ -3,9 +3,10 @@ import contextlib
 import logging
 import signal
 import sys
-from typing import Optional
+from typing import Callable, Optional
 
 from agents.audio_agent import AudioAgent
+from agents.codex_input_agent import CodexInputAgent
 from agents.control_agent import ControlAgent
 from agents.openclaw_input_agent import OpenClawInputAgent
 from agents.speaker_agent import SpeakerAgent
@@ -22,6 +23,10 @@ class RuntimeStatus:
 
     def __init__(self) -> None:
         self._components: dict[str, dict] = {}
+        self._probes: dict[str, Callable[[], dict]] = {}
+
+    def watch(self, name: str, probe: Callable[[], dict]) -> None:
+        self._probes[name] = probe
 
     def set(
         self,
@@ -40,6 +45,13 @@ class RuntimeStatus:
 
     def as_dict(self) -> dict:
         components = {name: dict(value) for name, value in self._components.items()}
+        for name, probe in self._probes.items():
+            current = probe()
+            components[name] = {
+                **current,
+                "ok": current["state"] in {"started", "disabled"},
+                "critical": True,
+            }
         ready = all(
             bool(component.get("ok"))
             for component in components.values()
@@ -84,7 +96,12 @@ async def main() -> None:
             reason=str(reason or "api"),
         )
 
+    runtime_error: RuntimeError | None = None
+
     async def _on_app_stop(ev) -> None:
+        nonlocal runtime_error
+        if ev.payload.get("fatal"):
+            runtime_error = RuntimeError(str(ev.payload.get("reason") or "runtime failure"))
         logging.info(
             "main: got app/stop from %s (%s)",
             ev.payload.get("source"),
@@ -105,16 +122,17 @@ async def main() -> None:
     audio: Optional[AudioAgent] = None
     speech_gate: Optional[SpeechGateAgent] = None
     control: Optional[ControlAgent] = None
-    openclaw_input: Optional[OpenClawInputAgent] = None
+    assistant_input: CodexInputAgent | OpenClawInputAgent | None = None
     speaker: Optional[SpeakerAgent] = None
 
     if getattr(cfg, "audio", None):
         audio = AudioAgent()
+        status.watch("stt", audio.stt_status)
         try:
             await audio.start()
-            status.set("audio", "started", critical=True)
-        except Exception:
-            status.set("audio", "failed", critical=True, error="failed to start AudioAgent")
+            status.watch("audio", audio.capture_status)
+        except Exception as exc:
+            status.set("audio", "failed", critical=True, error=f"AudioAgent: {exc}")
             logging.exception("main: failed to start AudioAgent")
             audio = None
     else:
@@ -139,14 +157,16 @@ async def main() -> None:
             return 0
         return await speaker.interrupt(reason="barge_in")
 
-    openclaw_input = OpenClawInputAgent(
-        on_barge_in_interrupt=_interrupt_speaker_for_barge_in,
-    )
+    provider = cfg.assistant.provider
+    if provider == "codex":
+        assistant_input = CodexInputAgent(on_barge_in_interrupt=_interrupt_speaker_for_barge_in)
+    elif provider == "openclaw" and cfg.openclaw.enabled:
+        assistant_input = OpenClawInputAgent(on_barge_in_interrupt=_interrupt_speaker_for_barge_in)
 
     async def _handle_local_stop() -> int:
         dropped = 0
-        if openclaw_input is not None:
-            dropped += int(await openclaw_input.clear_pending_messages() or 0)
+        if assistant_input is not None:
+            dropped += int(await assistant_input.clear_pending_messages() or 0)
         if speaker is not None:
             dropped += int(await speaker.interrupt(reason="local_stop") or 0)
         return dropped
@@ -187,6 +207,11 @@ async def main() -> None:
         logging.exception("main: failed to start SpeechGateAgent")
         speech_gate = None
 
+    if assistant_input is not None:
+        status.set(f"{provider}_input", "starting", critical=True)
+    else:
+        status.set("assistant_input", "disabled")
+
     if speech_gate is not None:
         control = ControlAgent(
             speech_gate=speech_gate,
@@ -204,18 +229,18 @@ async def main() -> None:
     else:
         status.set("control", "disabled")
 
-    try:
-        await openclaw_input.start()
-        status.set("openclaw_input", "started", critical=True)
-    except Exception:
-        status.set(
-            "openclaw_input",
-            "failed",
-            critical=True,
-            error="failed to start OpenClawInputAgent",
-        )
-        logging.exception("main: failed to start OpenClawInputAgent")
-        openclaw_input = None
+    if assistant_input is not None:
+        component = f"{provider}_input"
+        try:
+            await assistant_input.start()
+            if provider == "codex":
+                status.watch(component, assistant_input.status)
+            else:
+                status.set(component, "started", critical=True)
+        except Exception as exc:
+            status.set(component, "failed", critical=True, error=str(exc))
+            logging.exception("main: failed to start %s", component)
+            assistant_input = None
 
     startup_error: RuntimeError | None = None
     if bool(getattr(cfg.service, "strict_startup", False)) and not status.as_dict()["ready"]:
@@ -270,8 +295,8 @@ async def main() -> None:
                 pass
 
         try:
-            if openclaw_input:
-                await openclaw_input.close()
+            if assistant_input:
+                await assistant_input.close()
         except Exception:
             pass
 
@@ -313,6 +338,8 @@ async def main() -> None:
             logging.info("Listener voice runtime shutdown complete")
         if startup_error is not None:
             raise startup_error
+        if runtime_error is not None:
+            raise runtime_error
 
 
 if __name__ == "__main__":

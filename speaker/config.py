@@ -120,6 +120,7 @@ class TTSConfig:
 @dataclass(slots=True)
 class TTSFileRenderConfig:
     enabled: bool = True
+    backend: str = "shared"
     output_dir: str = "state/tts-files"
     max_text_chars: int = 5000
     max_pending_jobs: int = 8
@@ -611,9 +612,13 @@ def _normalize_tts_config(config: TTSConfig) -> TTSConfig:
 
 def _normalize_file_render_config(config: TTSFileRenderConfig) -> TTSFileRenderConfig:
     output_dir = str(config.output_dir or "state/tts-files").strip() or "state/tts-files"
+    backend = str(config.backend or "shared").strip().casefold()
+    if backend not in {"shared", "voxcpm2"}:
+        raise ValueError("speaker.file_render.backend must be shared or voxcpm2")
     return replace(
         config,
         enabled=bool(config.enabled),
+        backend=backend,
         output_dir=output_dir,
         max_text_chars=max(1, min(65536, int(config.max_text_chars))),
         max_pending_jobs=max(1, min(128, int(config.max_pending_jobs))),

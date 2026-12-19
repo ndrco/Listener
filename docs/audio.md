@@ -281,11 +281,11 @@ If the values are out of range, they are automatically corrected when the config
 `audio.writer.BufferedSpeechWriter` subscribes to `cfg.events.audio.processed_frame` and `cfg.events.audio.voice_activity` events, accumulating PCM frames before, during, and after the VAD event. This allows you to send segments to the speech recognition engine without cropped beginnings and ends. The behavior is configured through the `audio.buffer` section in `config/config.json` (and, accordingly, `cfg.audio.buffer`):
 
 * `pre_roll_ms` — how many milliseconds of PCM to keep in the ring buffer before voice activation;
-* `post_roll_ms` — post-buffer duration after voice deactivation until the end of the segment;
+* `post_roll_ms` sets how long to wait for speech to resume after VAD goes inactive. The bundled config uses 800 ms with `min_silence_duration_ms=400`. When VAD detects speech again inside that window, the same segment continues. Increasing the value allows longer pauses and delays completion, including stop commands. The wait is capped by `max_silence_ms`.
 * `max_silence_ms` is the maximum permissible silence between active frames, after which the segment ends;
 * `max_segment_duration_ms` — limit on the duration of one segment (milliseconds);
 * `max_segment_bytes` — maximum segment size in bytes (limits the accumulated PCM);
-* `queue_maxsize` — limit on the number of prepared segments in the internal queue (0 — no limit).
+* `queue_maxsize` limits waiting segments (default 8). A full queue discards the oldest segment. Non-positive values select the default limit.
 
 You can create an instance through `BufferedSpeechWriter.from_config()`, which automatically reads values from `cfg.audio.buffer`.
 
@@ -299,7 +299,7 @@ active stage of the Listener pipeline.
 ## Related Components and Tests
 
 * The `audio` package contains `microphone`, `processing`, `stt`, `writer` modules and service files like `config/silero_vad_config.json`.
-* Integration and unit checks lie in `tests/test_microphone.py`, `tests/test_audio_processing.py`, `tests/test_vad_pipeline.py`, `tests/test_vad_pipeline_local_vad.py`, `tests/test_windows_audio_processing.py`, `tests/test_audio_stt.py`, `tests/test_whisper_engine.py`, `tests/test_silero_vad_helper.py`, `tests/test_record.py`.
+* Integration and unit checks lie in `tests/test_microphone.py`, `tests/test_audio_processing.py`, `tests/test_vad_pipeline.py`, `tests/test_vad_pipeline_local_vad.py`, `tests/test_windows_audio_processing.py`, `tests/test_audio_stt.py`, `tests/test_gigaam_engine.py`, `tests/test_silero_vad_helper.py`, `tests/test_record.py`.
 * The configuration and type diagrams are described in `core.config`.
 
 Use this document as an entry point when configuring, extending, and debugging the audio subsystem.

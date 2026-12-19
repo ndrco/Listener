@@ -62,6 +62,7 @@ class _ParecLoopbackStream:
         self._on_chunk = on_chunk
         self._debug = bool(debug)
         self._stop_event = threading.Event()
+        self._last_frame_at = 0.0
         self._proc: subprocess.Popen[bytes] | None = None
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
@@ -94,6 +95,7 @@ class _ParecLoopbackStream:
             name="ParecLoopback.stderr",
             daemon=True,
         )
+        self._last_frame_at = time.clock_gettime(time.CLOCK_BOOTTIME)
         self._stdout_thread.start()
         self._stderr_thread.start()
 
@@ -120,6 +122,15 @@ class _ParecLoopbackStream:
     def close(self) -> None:
         self.stop()
 
+    @property
+    def active(self) -> bool:
+        # Linux BOOTTIME includes time spent asleep, unlike CLOCK_MONOTONIC.
+        return bool(
+            self._proc and self._proc.poll() is None
+            and self._stdout_thread and self._stdout_thread.is_alive()
+            and time.clock_gettime(time.CLOCK_BOOTTIME) - self._last_frame_at < 5
+        )
+
     def error_tail(self) -> str:
         return "\n".join(self._stderr_tail[-6:]).strip()
 
@@ -135,6 +146,7 @@ class _ParecLoopbackStream:
             if len(data) % 2:
                 data = data[:-1]
             if data:
+                self._last_frame_at = time.clock_gettime(time.CLOCK_BOOTTIME)
                 self._on_chunk(data)
 
     def _read_stderr(self) -> None:
@@ -184,6 +196,7 @@ class AudioProcessor:
         bus: Optional[EventBus] = None,
         debug: Optional[bool] = None,
         queue_maxsize: int = 0,
+        publish_only: bool = False,
     ) -> None:
         audio_cfg = cfg.audio
         input_cfg = audio_cfg.input
@@ -222,6 +235,7 @@ class AudioProcessor:
         self._input_queue: "asyncio.Queue[bytes | None]" = asyncio.Queue(
             maxsize=queue_maxsize
         )
+        self._publish_only = publish_only
         self._output_queue: "asyncio.Queue[ProcessedAudioFrame | None]" = (
             asyncio.Queue(maxsize=queue_maxsize)
         )
@@ -252,6 +266,8 @@ class AudioProcessor:
         self._aec_loopback_params: dict[str, Any] | None = None
         self._aec_loopback_stream: Any | None = None
         self._aec_loopback_task: asyncio.Task[None] | None = None
+        self._pulse_watch: asyncio.Task[None] | None = None
+        self._follow_pulse = False
         self._aec_loopback_queue: "asyncio.Queue[bytes]" | None = None
         self._aec_loopback_dropped_frames: int = 0
         self._aec_loopback_last_drop_log_ts: float = 0.0
@@ -322,6 +338,8 @@ class AudioProcessor:
             self._worker(), name="AudioProcessing"
         )
         await self._start_aec_loopback_capture()
+        if self._follow_pulse:
+            self._pulse_watch = asyncio.create_task(self._watch_pulse(), name="AEC.monitor")
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -362,6 +380,11 @@ class AudioProcessor:
         self._running = False
         if self._debug:
             log.debug("audio.processing: stopping processor")
+        if self._pulse_watch is not None:
+            self._pulse_watch.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._pulse_watch
+            self._pulse_watch = None
         await self._stop_aec_loopback_capture()
         await self._input_queue.put(None)
         task = self._worker_task
@@ -779,7 +802,9 @@ class AudioProcessor:
                 pass
 
         if self._should_prefer_pulse_loopback(loopback_backend):
-            pulse_source = self._resolve_pulse_loopback_source_name()
+            pulse_source = await asyncio.to_thread(self._resolve_pulse_loopback_source_name)
+            # Never substitute a different monitor for a configured source.
+            self._follow_pulse = bool(self._aec_loopback_params.get("source_name"))
             if pulse_source:
                 try:
                     stream = self._create_pulse_loopback_stream(
@@ -801,6 +826,7 @@ class AudioProcessor:
                             exc_info=False,
                         )
                 else:
+                    self._follow_pulse = True
                     self._aec_loopback_stream = stream
                     self._aec_loopback_task = asyncio.create_task(
                         _drain(), name="AudioProcessingLoopback"
@@ -813,6 +839,11 @@ class AudioProcessor:
                         blocksize,
                     )
                     return
+
+            if self._follow_pulse:
+                self._aec_loopback_queue = None
+                log.warning("audio.processing: playback monitor unavailable, AEC reference disabled")
+                return
 
         backend = self._load_sounddevice_backend()
         if backend is None:
@@ -943,6 +974,29 @@ class AudioProcessor:
             blocksize,
         )
 
+    def aec_status(self) -> str:
+        if self._aec is None:
+            return "disabled"
+        if self._aec_playback_source == "loopback" and self._aec_loopback_stream is None:
+            return "monitor_unavailable"
+        return "started"
+
+    async def _watch_pulse(self) -> None:
+        while self._running and self._aec is not None:
+            await asyncio.sleep(2.0)
+            await self._refresh_pulse()
+
+    async def _refresh_pulse(self) -> None:
+        source = await asyncio.to_thread(self._resolve_pulse_loopback_source_name)
+        stream = self._aec_loopback_stream
+        if stream is not None:
+            if source == stream.source_name and getattr(stream, "active", True):
+                return
+            log.warning("audio.processing: playback monitor changed or stopped, reopening AEC")
+            await self._stop_aec_loopback_capture()
+        if source:
+            await self._start_aec_loopback_capture()
+
     async def _stop_aec_loopback_capture(self) -> None:
         task = self._aec_loopback_task
         self._aec_loopback_task = None
@@ -1042,15 +1096,9 @@ class AudioProcessor:
 
         default_sink = self._run_pactl("get-default-sink")
         sources = self._query_pulse_sources()
-        names = {source["name"] for source in sources}
-        if default_sink:
-            candidate = f"{default_sink}.monitor"
-            if not names or candidate in names:
-                return candidate
-        monitors = [source["name"] for source in sources if source["is_monitor"]]
-        if monitors:
-            return monitors[0]
-        return None
+        names = {item["name"] for item in sources if item["is_monitor"]}
+        candidate = f"{default_sink}.monitor"
+        return candidate if default_sink and candidate in names else None
 
     def _find_pulse_monitor_source(self, *, name_contains: str) -> str | None:
         sources = self._query_pulse_sources()
@@ -1306,7 +1354,8 @@ class AudioProcessor:
                 vad_cfg = getattr(self.config, "vad", None)
                 if vad_cfg and getattr(vad_cfg, "publish_voice_activity", False):
                     await self._maybe_publish_vad(frame)
-                await self._output_queue.put(frame)
+                if not self._publish_only:
+                    await self._output_queue.put(frame)
         except Exception:
             log.exception("audio.processing: worker crashed")
         finally:

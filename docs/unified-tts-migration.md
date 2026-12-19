@@ -2,6 +2,8 @@
 
 [Русская версия](unified-tts-migration_RUS.md)
 
+> Historical instructions for the CosyVoice3 setup. For GigaAM with Piper or VoxCPM2 use the [current profiles](../INSTALL.md).
+
 This runbook migrates an existing Listener installation from separate VoxCPM2
 and CosyVoice3 environments to one Python 3.12 environment. The model workers
 remain separate processes; only their interpreter and installed packages are
@@ -17,7 +19,7 @@ cd /absolute/path/to/Listener
 python3.12 -m venv .venv-unified-20260801
 .venv-unified-20260801/bin/python -m pip install --upgrade pip
 .venv-unified-20260801/bin/python -m pip install \
-  -r requirements-unified-cu128-py312.txt
+  -r requirements-unified-cu128-py312.txt -r requirements-test.txt
 .venv-unified-20260801/bin/python -m pip check
 mkdir -p .deploy-backups/20260801-unified-env
 .venv-unified-20260801/bin/python -m pip freeze \
@@ -25,7 +27,7 @@ mkdir -p .deploy-backups/20260801-unified-env
 ```
 
 The unified requirements deliberately use the CPU-only TorchCodec wheel. It
-decodes reference audio on CPU while PyTorch, Whisper, VoxCPM2, and CosyVoice3
+decodes reference audio on CPU while PyTorch, GigaAM, VoxCPM2, and CosyVoice3
 continue to use CUDA.
 
 Copy external model assets into the production checkout before changing the

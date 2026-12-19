@@ -26,6 +26,7 @@ OpenClaw skill -> Listener control API -> existing neural worker -> WAV file
 
 ```json
 {
+  "assistant": {"provider": "openclaw"},
   "openclaw": {
     "enabled": true,
     "command": "openclaw",
@@ -125,7 +126,7 @@ Listener и звуковые сигналы остаются приглушён�
 - `standby` — все фразы заблокированы; требуется TTL.
 
 `chatty` и другие временные режимы оцениваются по времени начала сегмента STT, поэтому
-фраза, начавшаяся внутри окна TTL, по-прежнему использует этот режим, даже если Whisper
+фраза, начавшаяся внутри окна TTL, по-прежнему использует этот режим, даже если GigaAM
 завершается после истечения срока TTL.
 
 ## Работа Speaker

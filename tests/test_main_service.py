@@ -45,6 +45,12 @@ class FakeIndicators:
 class FakeAudioAgent:
     fail_start = False
 
+    def stt_status(self):
+        return {"state": "started"}
+
+    def capture_status(self):
+        return {"state": "started"}
+
     async def start(self) -> None:
         if self.fail_start:
             raise RuntimeError("audio boom")
@@ -76,6 +82,11 @@ class FakeOpenClawInputAgent:
 
     async def clear_pending_messages(self) -> int:
         return 0
+
+
+class FakeCodexInputAgent(FakeOpenClawInputAgent):
+    def status(self):
+        return {"state": "started", "busy": False}
 
 
 class FakeSpeechGateAgent:
@@ -129,6 +140,7 @@ def _patch_runtime(monkeypatch) -> FakeBus:
     monkeypatch.setattr(main_module, "AudioAgent", FakeAudioAgent)
     monkeypatch.setattr(main_module, "SpeakerAgent", FakeSpeakerAgent)
     monkeypatch.setattr(main_module, "OpenClawInputAgent", FakeOpenClawInputAgent)
+    monkeypatch.setattr(main_module, "CodexInputAgent", FakeCodexInputAgent)
     monkeypatch.setattr(main_module, "SpeechGateAgent", FakeSpeechGateAgent)
     monkeypatch.setattr(main_module, "ControlAgent", FakeControlAgent)
     return fake_bus
@@ -174,3 +186,101 @@ def test_main_strict_startup_raises_when_critical_component_fails(monkeypatch):
         assert FakeControlAgent.instances[0].closed is True
 
     asyncio.run(_runner())
+
+
+def test_readiness_tracks_live_stt_errors_and_recovery():
+    status = main_module.RuntimeStatus()
+    stt = {"state": "started", "device": "cuda", "error": None}
+    status.watch("stt", lambda: stt)
+    assert status.as_dict()["ready"]
+    stt.update(state="failed", error="decoder error")
+    assert not status.as_dict()["ready"]
+    assert status.as_dict()["last_error"] == "decoder error"
+    stt.update(state="started", device="cpu", error=None)
+    assert status.as_dict()["components"]["stt"]["device"] == "cpu"
+    assert status.as_dict()["ready"]
+
+
+@pytest.mark.asyncio
+async def test_strict_runtime_capture_failure_exits_with_error(monkeypatch):
+    bus = _patch_runtime(monkeypatch)
+
+    async def lose_input(self):
+        await bus.publish(cfg.events.app.stop, source="audio", reason="no frames", fatal=True)
+
+    monkeypatch.setattr(FakeControlAgent, "start", lose_input)
+    monkeypatch.setattr(cfg.service, "strict_startup", True)
+    with pytest.raises(RuntimeError, match="no frames"):
+        await main_module.main()
+    assert bus.stopped
+
+
+@pytest.mark.asyncio
+async def test_audio_agent_reopens_input_then_reports_exhausted_retries(monkeypatch):
+    from agents import audio_agent
+
+    bus = FakeBus()
+    errors = []
+
+    async def on_stop(event):
+        errors.append(event.payload)
+
+    bus.subscribe(cfg.events.app.stop, on_stop)
+    instances = []
+
+    class Mic:
+        def __init__(self, **kwargs):
+            instances.append(self)
+            self.closed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def wait_for_frame(self, timeout):
+            if len(instances) > 2:
+                raise RuntimeError("no callback")
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        async def stop(self):
+            self.closed = True
+
+    class Processor:
+        def aec_status(self):
+            return "disabled"
+
+    monkeypatch.setattr(audio_agent, "MicrophoneStream", Mic)
+    monkeypatch.setattr(audio_agent, "_MIC_RETRY_DELAY", 0)
+    monkeypatch.setattr(cfg.service, "strict_startup", True)
+    agent = audio_agent.AudioAgent(bus=bus)
+    agent._processor = Processor()
+    await agent._open_microphone()
+    agent._running = True
+    await agent._run_microphone_loop()
+    assert len(instances) == 2 + audio_agent._MIC_RETRIES
+    assert all(mic.closed for mic in instances)
+    assert agent.capture_status()["state"] == "failed"
+    assert errors == [{"source": "audio", "reason": "no callback", "fatal": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["codex", "local", "openclaw"])
+async def test_main_routes_only_selected_assistant(monkeypatch, provider):
+    _patch_runtime(monkeypatch)
+    monkeypatch.setattr(cfg.assistant, "provider", provider)
+    monkeypatch.setattr(cfg.openclaw, "enabled", True)
+    monkeypatch.setattr(cfg.service, "strict_startup", True)
+    calls = []
+
+    async def record_start(self):
+        calls.append(type(self))
+
+    monkeypatch.setattr(FakeOpenClawInputAgent, "start", record_start)
+    await main_module.main()
+    assert calls == {"codex": [FakeCodexInputAgent], "local": [], "openclaw": [FakeOpenClawInputAgent]}[provider]
+    status = FakeControlAgent.instances[0].status_provider()
+    assert status["ready"]
+    if provider == "codex":
+        assert status["components"]["codex_input"]["ok"]
+        assert "openclaw_input" not in status["components"]

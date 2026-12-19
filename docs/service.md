@@ -4,21 +4,18 @@
 
 Listener should run as a foreground Python process supervised by systemd. Use a
 user service on Linux, because Listener needs access to the user's microphone,
-PipeWire/PulseAudio session, and local OpenClaw environment.
+PipeWire/PulseAudio session, and the selected assistant environment.
 
 ## Before Installing
 
-Finish the normal setup first:
+Follow the [installation guide](../INSTALL.md) to create a versioned Python 3.12
+environment for your profile. Use uv on Kubuntu 26.04. Point `.venv` to the
+tested environment and prepare the models. Check local files and services
+without recording audio
 
 ```bash
-git clone <repository-url>
-cd Listener
-python3.12 -m venv .venv
-. .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-pip install -r requirements-optional.txt
-.venv/bin/python utils/silero_vad_model_downloader.py
+.venv/bin/python -m utils.gigaam_model --check
+.venv/bin/python -m utils.doctor
 ```
 
 Then configure `config/config.json` for this machine:
@@ -27,7 +24,10 @@ Then configure `config/config.json` for this machine:
 - `audio.processing.aec.loopback_source_name` if AEC should use a specific monitor source.
 - `audio.stt.device` and `speech_gate.model.device`, especially on CPU-only machines.
 - `speaker.enabled=false` for the first run, or set real `speaker.piper.command` and `speaker.piper.model` paths.
-- `openclaw.gateway_url`, `openclaw.gateway_token`, and `openclaw.session_key` if your OpenClaw Gateway is not using the defaults.
+- `assistant.provider` selects `codex`, `local` or `openclaw`. For Codex, check
+  `codex login status` under the service account. Set `assistant.codex_command`
+  to an absolute path if needed for the service PATH.
+- For OpenClaw only, set `openclaw.gateway_url`, `openclaw.gateway_token`, and `openclaw.session_key` if your OpenClaw Gateway is not using the defaults.
 
 Run one manual smoke test before creating the service:
 
@@ -70,14 +70,15 @@ Preview the generated unit without writing anything:
 .venv/bin/python utils/install_user_service.py --dry-run
 ```
 
-The raw template lives at `deploy/systemd/listener.service`. It contains the
-paths for this checkout and is useful as a readable reference. If you copy it
-manually, edit these fields in `~/.config/systemd/user/listener.service`:
+The installer replaces `@PROJECT_ROOT@` in `deploy/systemd/listener.service`
+with the absolute project path and quotes command paths. To validate the generated
+unit before installing it, write the preview to a temporary directory
 
-- `WorkingDirectory`
-- `ExecStart`
-- `ExecReload`
-- `ExecStop`
+```bash
+unit_dir=$(mktemp -d)
+.venv/bin/python utils/install_user_service.py --dry-run > "$unit_dir/listener.service"
+systemd-analyze --user verify "$unit_dir/listener.service"
+```
 
 ## Run
 
@@ -88,8 +89,17 @@ systemctl --user status listener.service
 .venv/bin/python utils/listenerctl.py ready
 ```
 
-`health` only checks that the control API is alive. `ready` checks whether
-critical Listener components started successfully.
+`health` checks the control API. In `ready --json`, `components.audio` shows
+capture and AEC status. `components.stt` reports the device, error and queue.
+Three seconds without frames, even in silence, trigger up to three attempts
+to reopen the microphone. Readiness is false while capture is down. In strict
+mode, exhausting retries exits with an error so systemd can restart Listener.
+`monitor_unavailable` means AEC lacks a reference from the current output.
+In Codex mode, `components.codex_input` reports busy status, queue depth and
+request failures. A successful CLI login check at startup establishes local
+readiness. Model connectivity is tested only when a request runs.
+In OpenClaw mode, check gateway connectivity
+separately using `utils.doctor` and the journal.
 
 If `ready` prints `listener=not_ready`, inspect the component list and the last
 error:
@@ -128,7 +138,7 @@ stuck reply playback, and forces ducking volumes to restore without restarting
 the Python process. On PipeWire/WirePlumber systems it also restores persisted
 ducking baselines from `state/ducking_state.json` and normalizes the
 Speaker/Listener output route settings, so reload is the first recovery command
-to try after a bad barge-in or interrupted long OpenClaw response.
+to try after a bad barge-in or interrupted long response.
 
 ## Strict Startup
 
@@ -142,7 +152,7 @@ service startup fail when a critical component cannot start, enable this in
 }
 ```
 
-Critical components are audio input, SpeechGate, OpenClaw input forwarding, and
+Critical components are audio input, SpeechGate, the selected assistant transport, and
 Speaker when `speaker.enabled=true`.
 
 Runtime mode changes are stored locally in `state/runtime_state.json`. That file
@@ -175,5 +185,6 @@ systemctl --user daemon-reload
   `audio.input.device_index` or the system default input device.
 - No spoken replies: check `speaker.enabled`, Piper paths, and
   `listenerctl speaker status`.
-- OpenClaw receives no phrases: check `speech_gate` mode, OpenClaw Gateway
+- For a `codex_input` failure, check the CLI path, `codex login status` and service log.
+- If using OpenClaw and no phrases arrive, check `speech_gate` mode, OpenClaw Gateway
   settings, and `listenerctl ready`.

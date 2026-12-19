@@ -4,21 +4,18 @@
 
 Listener следует запускать как foreground-процесс Python под контролем systemd. Используйте
 пользовательскую службу в Linux, поскольку Listener нужен доступ к микрофону
-пользователя, сеансу PipeWire/PulseAudio и локальной среде OpenClaw.
+пользователя, сеансу PipeWire/PulseAudio и окружению выбранного ассистента.
 
 ## Перед установкой
 
-Сначала завершите обычную настройку:
+По [инструкции установки](../INSTALL_RUS.md) собери выбранный профиль
+на Python 3.12 в отдельном каталоге. В Kubuntu 26.04 для этого подходит uv.
+Создай ссылку `.venv` на проверенное окружение и подготовь модели.
+Проверь файлы и доступность локальных служб без записи микрофона
 
 ```bash
-git clone <repository-url>
-cd Listener
-python3.12 -m venv .venv
-. .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-pip install -r requirements-optional.txt
-.venv/bin/python utils/silero_vad_model_downloader.py
+.venv/bin/python -m utils.gigaam_model --check
+.venv/bin/python -m utils.doctor
 ```
 
 Затем настройте `config/config.json` для этой машины:
@@ -30,7 +27,10 @@ pip install -r requirements-optional.txt
   CPU.
 - `speaker.enabled=false` для первого запуска или установите реальные пути
   `speaker.piper.command` и `speaker.piper.model`.
-- `openclaw.gateway_url`, `openclaw.gateway_token` и `openclaw.session_key`, если ваш
+- `assistant.provider` выбирает `codex`, `local` или `openclaw`. Для Codex проверь
+  `codex login status` от имени пользователя службы и укажи абсолютный путь
+  `assistant.codex_command`, если CLI отсутствует в PATH службы.
+- Только для OpenClaw нужны `openclaw.gateway_url`, `openclaw.gateway_token` и `openclaw.session_key`, если ваш
   шлюз OpenClaw не использует настройки по умолчанию.
 
 Перед созданием службы выполните ручной smoke-тест:
@@ -74,14 +74,15 @@ pip install -r requirements-optional.txt
 .venv/bin/python utils/install_user_service.py --dry-run
 ```
 
-Необработанный шаблон находится по адресу `deploy/systemd/listener.service`. Он содержит
-пути для этого checkout и служит читаемым образцом. Если вы копируете его
-вручную, отредактируйте эти поля в `~/.config/systemd/user/listener.service`:
+Установщик заменяет `@PROJECT_ROOT@` в `deploy/systemd/listener.service`
+абсолютным путём и заключает пути команд в кавычки. Чтобы проверить unit до установки,
+запиши вывод в отдельный временный каталог
 
-- `WorkingDirectory`
-- `ExecStart`
-- `ExecReload`
-- `ExecStop`
+```bash
+unit_dir=$(mktemp -d)
+.venv/bin/python utils/install_user_service.py --dry-run > "$unit_dir/listener.service"
+systemd-analyze --user verify "$unit_dir/listener.service"
+```
 
 ## Запуск
 
@@ -92,8 +93,17 @@ systemctl --user status listener.service
 .venv/bin/python utils/listenerctl.py ready
 ```
 
-`health` только проверяет работоспособность API управления. `ready` проверяет, успешно
-ли запустились критически важные компоненты Listener.
+`health` проверяет API управления. В `ready --json` раздел `components.audio`
+показывает состояние захвата и AEC, `components.stt` — устройство, ошибку и очередь
+распознавания. Если три секунды нет кадров даже в тишине, Listener делает до трёх
+попыток открыть микрофон. Пока захвата нет, готовность снимается. В строгом режиме
+после исчерпания попыток процесс завершается с ошибкой и systemd перезапускает его.
+`monitor_unavailable` означает, что AEC не получает звук текущего выхода.
+В режиме Codex раздел `components.codex_input` показывает занятость, очередь и
+ошибки запросов. `started` означает успешную локальную проверку CLI при запуске.
+Успешность обращения к модели проверяется только при запросе.
+В режиме OpenClaw соединение со шлюзом проверяй
+отдельно через `utils.doctor` и журнал.
 
 Если `ready` печатает `listener=not_ready`, проверьте список компонентов и последнюю
 ошибку:
@@ -133,13 +143,13 @@ Listener. Он запускает `listenerctl.py speech_gate_reset --reason sys
 базовые уровни приглушения из `state/ducking_state.json` и нормализует настройки
 выходного маршрута Speaker/Listener, поэтому перезагрузка — это первая команда
 восстановления, которую следует попробовать после неудачного перебивания или
-прерванного длительного ответа OpenClaw.
+прерванного длительного ответа.
 
 ## Строгий запуск
 
 По умолчанию Listener сохраняет существующее поведение запуска в режиме best effort.
 Чтобы запуск службы завершался сбоем при невозможности запустить критический
-компонента, включите это в `config/config.json`:
+компонент, включите это в `config/config.json`:
 
 ```json
 "service": {
@@ -147,7 +157,7 @@ Listener. Он запускает `listenerctl.py speech_gate_reset --reason sys
 }
 ```
 
-Важнейшими компонентами являются аудиовход, SpeechGate, переадресация ввода OpenClaw и
+Важнейшими компонентами являются аудиовход, SpeechGate, выбранный канал ассистента и
 Speaker при `speaker.enabled=true`.
 
 Изменения режима выполнения сохраняются локально в `state/runtime_state.json`. Этот файл
@@ -179,5 +189,6 @@ systemctl --user daemon-reload
   `audio.input.device_index` или устройство ввода системы по умолчанию.
 - Нет голосовых ответов: проверьте пути `speaker.enabled`, Piper и `listenerctl speaker
   status`.
-- OpenClaw не получает фраз: проверьте режим `speech_gate`, настройки шлюза OpenClaw и
+- При ошибке `codex_input` проверь путь к CLI, `codex login status` и журнал службы.
+- Если выбран OpenClaw и он не получает фраз, проверьте режим `speech_gate`, настройки шлюза OpenClaw и
   `listenerctl ready`.

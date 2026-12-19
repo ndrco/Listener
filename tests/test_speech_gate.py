@@ -291,6 +291,7 @@ def test_speech_gate_loads_assistant_name_from_openclaw_identity(tmp_path):
 
 
 def test_speech_gate_auto_discovers_openclaw_workspace_from_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(cfg.assistant, "provider", "openclaw")
     home = tmp_path / "home"
     openclaw_config = home / ".openclaw" / "openclaw.json"
     workspace = tmp_path / "openclaw-workspace"
@@ -701,6 +702,7 @@ def test_speech_gate_agent_emits_rejected_indicator(monkeypatch):
 
 
 def test_speech_gate_agent_local_stop_command_calls_openclaw_abort(monkeypatch):
+    monkeypatch.setattr(cfg.assistant, "provider", "openclaw")
     async def _runner() -> None:
         class DummyBus:
             def __init__(self) -> None:

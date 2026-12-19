@@ -1,307 +1,212 @@
+from __future__ import annotations
+
 import asyncio
 import logging
-from pathlib import Path
-import sys
-import time
+from threading import Event as ThreadEvent, get_ident
+from types import SimpleNamespace
 
 import pytest
 
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-
-from audio.writer import SpeechSegment  # noqa: E402
-import audio.stt.streaming as streaming  # noqa: E402
-from audio.stt.streaming import WhisperStreamingTranscriber  # noqa: E402
-from core.config import WhisperSttCfg  # noqa: E402
+from agents.audio_agent import AudioAgent
+from audio.stt import StreamingTranscriber, Transcript, streaming
+from audio.writer import BufferedSpeechWriter, SpeechSegment
+from core.bus import Event, EventBus
+from core.config import SttCfg, cfg
 
 
-def test_whisper_streaming_transcriber_pipeline(monkeypatch):
-    """Full pipeline integration test for :class:`WhisperStreamingTranscriber`."""
+class RecordingBus:
+    def __init__(self):
+        self.events = []
 
-    async def runner() -> None:
-        partial_event = asyncio.Event()
-        final_event = asyncio.Event()
+    async def publish(self, topic, **payload):
+        self.events.append((topic, payload))
 
-        class DummyBus:
-            def __init__(self, partial_topic: str, final_topic: str) -> None:
-                self.events: list[tuple[str, dict]] = []
-                self.partial_topic = partial_topic
-                self.final_topic = final_topic
 
-            async def publish(self, topic: str, **payload):
-                self.events.append((topic, payload))
-                if topic == self.partial_topic:
-                    partial_event.set()
-                if topic == self.final_topic:
-                    final_event.set()
+def segment(index=1):
+    return SpeechSegment(
+        data=b"\x01\x02" * 16,
+        sample_rate=16000,
+        channels=1,
+        start_timestamp=123.25,
+        end_timestamp=123.75,
+        duration_ms=500.0,
+        frames=50,
+        voice_frames=45,
+        segment_id=f"seg-{index}",
+        metadata={"vad_probability_max": 0.95, "phrase_id": f"phrase-{index}",
+                  "pcm_data": b"private", "data": b"private"},
+    )
 
-        queue: asyncio.Queue[SpeechSegment] = asyncio.Queue()
 
-        class DummyWriter:
-            def __init__(self) -> None:
-                self.queue = queue
+def writer():
+    return SimpleNamespace(queue=asyncio.Queue(), dropped_segments=0)
 
-        writer = DummyWriter()
 
-        engine_calls: list[tuple[bytes, int]] = []
+class FakeEngine:
+    active_device = "cpu"
 
-        class FakeWhisperEngine:
-            def __init__(self, config, debug: bool = False) -> None:  # pragma: no cover - simple stub
-                self.config = config
-                self.debug = debug
+    def __init__(self, config):
+        self.config = config
 
-            def transcribe(self, data: bytes, sample_rate: int):
-                engine_calls.append((data, sample_rate))
-                return ["hello", "hello world"]
+    def transcribe(self, data, *, sample_rate):
+        assert (data, sample_rate) == (segment().data, 16000)
+        return Transcript("Да, да!", "да да", (("Да", "да"), ("Да, да!", "да да")))
 
-        monkeypatch.setattr(streaming, "WhisperEngine", FakeWhisperEngine)
 
-        stt_cfg = WhisperSttCfg(enabled=True, min_confidence=0.1, stability_timeout_s=0.0)
+@pytest.mark.asyncio
+async def test_ordered_pipeline_one_llm_event_per_segment(monkeypatch):
+    monkeypatch.setattr(streaming, "GigaAMEngine", FakeEngine)
+    config = SttCfg(enabled=True, partial_topic="test/partial", final_topic="test/final")
+    bus, source = RecordingBus(), writer()
+    agent = AudioAgent(bus=bus)
+    async with StreamingTranscriber(
+        source, stt_config=config, bus=bus, llm_queue_maxsize=2, on_final=agent._on_final_transcript,
+    ) as transcriber:
+        for i in [1, 2]:
+            await source.queue.put(segment(i))
+        await asyncio.wait_for(source.queue.join(), timeout=2)
+        assert [transcriber.llm_queue.get_nowait() for _ in range(2)] == ["Да, да!"] * 2
+        assert transcriber.status()["device"] == "cpu"
+    expected = [config.partial_topic] * 2 + [config.final_topic, cfg.events.llm.input_text]
+    assert [topic for topic, _ in bus.events] == expected * 2
+    for i, (_, payload) in enumerate(bus.events):
+        assert payload["segment_id"] == f"seg-{i // 4 + 1}"
+        assert payload["phrase_id"] == f"phrase-{i // 4 + 1}"
+        assert payload["start_timestamp"] == 123.25
+        assert payload["confidence"] == pytest.approx(0.95)
+        assert payload["stt_started_ns"] > 0 and payload["stt_ms"] >= 0
+        assert payload["stt_device"] == "cpu"
+        assert not any(isinstance(v, bytes) for v in payload.values())
+        assert payload["is_final"] == (i % 4 >= 2)
+        assert payload["text"] == ("Да" if i % 4 == 0 else "Да, да!")
+        assert payload["raw_text"] == ("да" if i % 4 == 0 else "да да")
 
-        bus = DummyBus(stt_cfg.partial_topic, stt_cfg.final_topic)
 
-        transcriber = WhisperStreamingTranscriber(
-            writer,
-            stt_config=stt_cfg,
-            bus=bus,
-            llm_queue_maxsize=2,
-        )
+@pytest.mark.asyncio
+async def test_load_and_transcribe_run_in_same_background_thread(monkeypatch):
+    release = ThreadEvent()
+    ids = []
 
-        await transcriber.start()
+    class Engine(FakeEngine):
+        def __init__(self, config):
+            ids.append(get_ident())
+            assert release.wait(2)
 
-        segment = SpeechSegment(
-            data=b"\x01\x02" * 16,
-            sample_rate=16_000,
-            channels=1,
-            start_timestamp=0.0,
-            end_timestamp=0.5,
-            duration_ms=500.0,
-            frames=50,
-            voice_frames=45,
-            metadata={"confidence": 0.95},
-        )
+        def transcribe(self, *args, **kwargs):
+            ids.append(get_ident())
+            assert release.wait(2)
+            return super().transcribe(*args, **kwargs)
 
-        await queue.put(segment)
-
-        await asyncio.wait_for(final_event.wait(), timeout=1.0)
-
-        text_for_llm = await asyncio.wait_for(transcriber.llm_queue.get(), timeout=1.0)
-
+    monkeypatch.setattr(streaming, "GigaAMEngine", Engine)
+    source = writer()
+    transcriber = StreamingTranscriber(source, bus=RecordingBus(), stt_config=SttCfg(enabled=True))
+    start = asyncio.create_task(transcriber.start())
+    try:
+        for i in [1, 2]:
+            async with asyncio.timeout(1):
+                while len(ids) != i:
+                    await asyncio.sleep(0.005)
+            assert ids[-1] != get_ident()
+            release.set()
+            if i == 1:
+                await start
+                release.clear()
+                await source.queue.put(segment())
+        await asyncio.wait_for(source.queue.join(), timeout=2)
+        assert ids[0] == ids[1]
+    finally:
+        release.set()
         await transcriber.stop()
 
-        assert engine_calls == [(segment.data, segment.sample_rate)]
 
-        partial_payloads = [
-            payload
-            for topic, payload in bus.events
-            if topic == stt_cfg.partial_topic
-        ]
-        final_payloads = [
-            payload for topic, payload in bus.events if topic == stt_cfg.final_topic
-        ]
+@pytest.mark.asyncio
+async def test_error_then_silence_then_success(monkeypatch, caplog):
+    results = iter([RuntimeError("decoder failed"), None, Transcript("стоп", "стоп")])
 
-        assert len(partial_payloads) == 2
-        assert [payload["text"] for payload in partial_payloads] == ["Hello", "Hello world"]
-        assert final_payloads and final_payloads[-1]["text"] == "Hello world."
-        assert final_payloads[-1]["raw_text"] == "hello world"
-        assert final_payloads[-1]["confidence"] == pytest.approx(0.95)
-        assert final_payloads[-1]["is_final"] is True
+    class Engine(FakeEngine):
+        def transcribe(self, data, *, sample_rate):
+            item = next(results)
+            if isinstance(item, Exception):
+                raise item
+            return item
 
-        assert text_for_llm == "Hello world."
-
-    asyncio.run(runner())
-
-
-def test_whisper_streaming_transcriber_start_does_not_block_event_loop(monkeypatch):
-    async def runner() -> None:
-        queue: asyncio.Queue[SpeechSegment] = asyncio.Queue()
-
-        class DummyWriter:
-            def __init__(self) -> None:
-                self.queue = queue
-
-        class FakeWhisperEngine:
-            def __init__(self, config, debug: bool = False) -> None:
-                del config, debug
-                time.sleep(0.25)
-
-            def transcribe(self, data: bytes, sample_rate: int):
-                del data, sample_rate
-                return []
-
-        monkeypatch.setattr(streaming, "WhisperEngine", FakeWhisperEngine)
-
-        stt_cfg = WhisperSttCfg(enabled=True)
-        transcriber = WhisperStreamingTranscriber(
-            DummyWriter(),
-            stt_config=stt_cfg,
-        )
-
-        started_at = time.monotonic()
-        start_task = asyncio.create_task(transcriber.start())
-        await asyncio.sleep(0.05)
-
-        assert time.monotonic() - started_at < 0.15
-        assert not start_task.done()
-
-        await asyncio.wait_for(start_task, timeout=1.0)
-        await transcriber.stop()
-
-    asyncio.run(runner())
-
-
-def test_whisper_streaming_transcriber_transcribe_does_not_block_event_loop(monkeypatch):
-    async def runner() -> None:
-        final_event = asyncio.Event()
-
-        class DummyBus:
-            def __init__(self, final_topic: str) -> None:
-                self.final_topic = final_topic
-
-            async def publish(self, topic: str, **payload):
-                del payload
-                if topic == self.final_topic:
-                    final_event.set()
-
-        queue: asyncio.Queue[SpeechSegment] = asyncio.Queue()
-
-        class DummyWriter:
-            def __init__(self) -> None:
-                self.queue = queue
-
-        class FakeWhisperEngine:
-            def __init__(self, config, debug: bool = False) -> None:
-                del config, debug
-
-            def transcribe(self, data: bytes, sample_rate: int):
-                del data, sample_rate
-                time.sleep(0.25)
-                return ["hello"]
-
-        monkeypatch.setattr(streaming, "WhisperEngine", FakeWhisperEngine)
-
-        stt_cfg = WhisperSttCfg(enabled=True, min_confidence=0.1, stability_timeout_s=0.0)
-        transcriber = WhisperStreamingTranscriber(
-            DummyWriter(),
-            stt_config=stt_cfg,
-            bus=DummyBus(stt_cfg.final_topic),
-        )
-
-        await transcriber.start()
-        await queue.put(
-            SpeechSegment(
-                data=b"\x01\x02" * 16,
-                sample_rate=16_000,
-                channels=1,
-                start_timestamp=0.0,
-                end_timestamp=0.5,
-                duration_ms=500.0,
-                frames=50,
-                voice_frames=45,
-                metadata={"confidence": 0.95},
-            )
-        )
-
-        started_at = time.monotonic()
-        await asyncio.sleep(0.05)
-
-        assert time.monotonic() - started_at < 0.15
-        assert not final_event.is_set()
-
-        await asyncio.wait_for(final_event.wait(), timeout=1.0)
-        await transcriber.stop()
-
-    asyncio.run(runner())
-
-
-def test_whisper_streaming_transcriber_logs_transcribe_error_and_keeps_running(
-    monkeypatch,
-    caplog,
-):
-    async def runner() -> None:
-        final_event = asyncio.Event()
-
-        class DummyBus:
-            def __init__(self, final_topic: str) -> None:
-                self.final_topic = final_topic
-                self.events: list[tuple[str, dict]] = []
-
-            async def publish(self, topic: str, **payload):
-                self.events.append((topic, payload))
-                if topic == self.final_topic:
-                    final_event.set()
-
-        queue: asyncio.Queue[SpeechSegment] = asyncio.Queue()
-
-        class DummyWriter:
-            def __init__(self) -> None:
-                self.queue = queue
-
-        class FakeWhisperEngine:
-            def __init__(self, config, debug: bool = False) -> None:
-                del config, debug
-                self.calls = 0
-
-            def transcribe(self, data: bytes, sample_rate: int):
-                del data, sample_rate
-                self.calls += 1
-                if self.calls == 1:
-                    raise RuntimeError("Library libcublas.so.12 is not found or cannot be loaded")
-                return ["hello"]
-
-        monkeypatch.setattr(streaming, "WhisperEngine", FakeWhisperEngine)
-
-        stt_cfg = WhisperSttCfg(
-            enabled=True,
-            model="test-model",
-            device="cuda",
-            compute_type="int8",
-            min_confidence=0.1,
-            stability_timeout_s=0.0,
-        )
-        bus = DummyBus(stt_cfg.final_topic)
-        transcriber = WhisperStreamingTranscriber(
-            DummyWriter(),
-            stt_config=stt_cfg,
-            bus=bus,
-        )
-
-        await transcriber.start()
-        for index in range(2):
-            await queue.put(
-                SpeechSegment(
-                    data=b"\x01\x02" * 16,
-                    sample_rate=16_000,
-                    channels=1,
-                    start_timestamp=float(index),
-                    end_timestamp=float(index) + 0.5,
-                    duration_ms=500.0,
-                    frames=50,
-                    voice_frames=45,
-                    metadata={"confidence": 0.95},
-                )
-            )
-
-        await asyncio.wait_for(final_event.wait(), timeout=1.0)
-        await transcriber.stop()
-
-        assert any(
-            topic == stt_cfg.final_topic and payload["text"] == "Hello."
-            for topic, payload in bus.events
-        )
-
+    monkeypatch.setattr(streaming, "GigaAMEngine", Engine)
+    source, bus = writer(), RecordingBus()
+    config = SttCfg(enabled=True)
     caplog.set_level(logging.ERROR, logger=streaming.log.name)
-    asyncio.run(runner())
+    async with StreamingTranscriber(source, bus=bus, stt_config=config) as transcriber:
+        for i in range(3):
+            await source.queue.put(segment(i))
+            await asyncio.wait_for(source.queue.join(), timeout=2)
+            status = transcriber.status()
+            if i == 0:
+                assert status["state"] == "failed"
+                assert "decoder failed" in status["error"]
+            else:
+                assert status["state"] == "started" and not status["error"]
+    assert "transcription failed for segment #1 (device=cpu)" in caplog.text
+    assert len(bus.events) == 1 and bus.events[0][1]["text"] == "стоп"
 
-    error_messages = [
-        record.getMessage()
-        for record in caplog.records
-        if record.name == streaming.log.name
-    ]
-    assert any("transcription failed for segment #1" in message for message in error_messages)
-    assert any("device=cuda" in message for message in error_messages)
-    assert any("compute_type=int8" in message for message in error_messages)
 
+@pytest.mark.asyncio
+async def test_startup_error_is_visible_and_worker_is_released(monkeypatch):
+    def fail(config):
+        raise FileNotFoundError("missing model")
+
+    monkeypatch.setattr(streaming, "GigaAMEngine", fail)
+    transcriber = StreamingTranscriber(writer(), stt_config=SttCfg(enabled=True))
+    with pytest.raises(FileNotFoundError, match="missing model"):
+        await transcriber.start()
+    assert transcriber.status()["state"] == "failed"
+    assert transcriber._executor is None
+
+
+def frame(number):
+    return Event("frame", {
+        "sample_rate": 16000, "channels": 1, "voice_activity": True,
+        "data": number.to_bytes(2, "little") * 160, "timestamp": number * .01,
+    })
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limits", [dict(max_segment_duration_ms=30), dict(max_segment_bytes=960)])
+async def test_continuous_voice_survives_limits_without_pre_roll_overlap(limits):
+    source = BufferedSpeechWriter(bus=EventBus(), **limits)
+    frames = [frame(n) for n in range(1, 9)]
+    for item in frames:
+        await source._on_processed_frame(item)
+    await source.close()
+    assert source.queue.qsize() == 3
+    segments = [source.queue.get_nowait() for _ in range(3)]
+    assert len({s.segment_id for s in segments}) == 3
+    assert b"".join(s.data for s in segments) == b"".join(f.payload["data"] for f in frames)
+
+
+@pytest.mark.asyncio
+async def test_full_queue_drops_oldest_without_blocking_shutdown():
+    source = BufferedSpeechWriter(bus=EventBus(), queue_maxsize=1, max_segment_duration_ms=20)
+    for n in range(1, 4):
+        await source._on_processed_frame(frame(n))
+    await asyncio.wait_for(source.close(), timeout=1)
+    assert source.dropped_segments == 1
+    assert source.queue.get_nowait().data == frame(3).payload["data"]
+    source.queue.task_done()
+    await asyncio.wait_for(source.queue.join(), timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("roll, silent_ms, expected", [
+    (50, 600, 2), (800, 600, 1), (800, 950, 2)
+])
+async def test_pause_between_vad_regions(roll, silent_ms, expected):
+    # The VAD has already spent its own silence window before becoming inactive.
+    source = BufferedSpeechWriter(bus=EventBus(), post_roll_ms=roll, pre_roll_ms=0)
+    states = [True] * 20 + [False] * (silent_ms // 10) + [True] * 20 + [False] * 105
+    for n, active in enumerate(states):
+        event = frame(n)
+        event.payload["voice_activity"] = active
+        await source._on_processed_frame(event)
+    assert source.queue.qsize() == expected
+    segments = [source.queue.get_nowait() for _ in range(expected)]
+    assert sum(s.voice_frames for s in segments) == 40
+    await source.close()

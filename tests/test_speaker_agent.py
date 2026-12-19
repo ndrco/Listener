@@ -606,6 +606,7 @@ def test_speaker_agent_keeps_gateway_running_for_emoji_display_when_speech_disab
         agent = SpeakerAgent(
             config=config,
             speech=RecordingSpeech(),
+            provider="openclaw",
             gateway_factory=lambda _cfg: gateway,
             state_store=RuntimeStateStore(None),
         )
@@ -619,3 +620,46 @@ def test_speaker_agent_keeps_gateway_running_for_emoji_display_when_speech_disab
             await agent.close()
 
     asyncio.run(_runner())
+
+
+def test_file_only_voxcpm_is_lazy_separate_and_closed(monkeypatch, tmp_path):
+    import agents.speaker_agent as module
+    from speaker.neural_tts import NeuralSpeechEngine
+
+    class Client:
+        def __init__(self):
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+    async def runner():
+        client = Client()
+        created = []
+
+        def build(config):
+            created.append(config.tts.backend)
+            assert config.speaker.tts_mode == "persistent"
+            return NeuralSpeechEngine(backend=config.tts.backend, client=client)
+
+        monkeypatch.setattr(module, "create_speech_engine", build)
+        config = SpeakerConfig().merge_dict({
+            "enabled": False, "emoji_display": {"enabled": False},
+            "tts_mode": "subprocess", "tts": {"backend": "piper"},
+            "file_render": {"backend": "voxcpm2", "output_dir": str(tmp_path)},
+        })
+        playback = BlockingSpeech()
+        agent = SpeakerAgent(config=config, speech=playback,
+                             state_store=RuntimeStateStore(tmp_path / "state.json"))
+        await agent.start()
+        try:
+            assert agent._speech is playback
+            assert created == ["voxcpm2"]
+            assert agent.get_status()["file_render"]["available"]
+            assert agent.get_status()["file_render"]["backend"] == "voxcpm2"
+            assert config.tts.backend == "piper"
+        finally:
+            await agent.close()
+        assert client.closed
+
+    asyncio.run(runner())

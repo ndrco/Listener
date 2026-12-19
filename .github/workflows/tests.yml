@@ -5,31 +5,35 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   pytest:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["24.04", "26.04"]
+    container: ubuntu:${{ matrix.ubuntu }}
     timeout-minutes: 30
-
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      OMP_NUM_THREADS: "4"
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install system audio dependencies
+      - name: Install system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libportaudio2 portaudio19-dev pulseaudio-utils
-
-      - name: Install Python dependencies
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl build-essential \
+            libportaudio2 libsndfile1 pulseaudio-utils pipewire-bin ffmpeg
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Build Python 3.12 CPU environment
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install -r requirements-optional.txt
-
+          uv venv --seed --python 3.12 --managed-python .venv
+          .venv/bin/python -m utils.doctor --system
+          .venv/bin/python -m pip install -r requirements.txt -r requirements-test.txt
+          .venv/bin/python -m pip check
+          .venv/bin/python -c 'from importlib.metadata import distributions; assert not {"faster-whisper", "ctranslate2", "openai-whisper"} & {d.name.lower() for d in distributions()}'
       - name: Run tests
-        run: python -m pytest -q
+        run: .venv/bin/python -m pytest -q

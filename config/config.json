@@ -18,8 +18,13 @@
   "service": {
     "strict_startup": false
   },
+  "assistant": {
+    "provider": "codex",
+    "codex_command": "codex",
+    "timeout_s": 120
+  },
   "openclaw": {
-    "enabled": true,
+    "enabled": false,
     "command": "openclaw",
     "transport": "gateway_ws",
     "source_topic": "llm/accepted_phrase",
@@ -57,6 +62,7 @@
     },
     "file_render": {
       "enabled": true,
+      "backend": "shared",
       "output_dir": "state/tts-files",
       "max_text_chars": 5000,
       "max_pending_jobs": 8,
@@ -163,7 +169,7 @@
     "attention_extension_seconds": 5.0,
     "patterns_file": "config/speech_gate_patterns.json",
     "identity_file": null,
-    "assistant_names": [],
+    "assistant_names": ["Кодекс", "Codex"],
     "command_verbs": [],
     "politeness_markers": [],
     "question_markers": [],
@@ -187,7 +193,8 @@
     },
     "llm": {
       "input_text": "llm/input_text",
-      "accepted_phrase": "llm/accepted_phrase"
+      "accepted_phrase": "llm/accepted_phrase",
+      "assistant_reply": "llm/assistant_reply"
     },
     "app": {
       "stop": "app/stop"
@@ -274,48 +281,21 @@
     },
     "buffer": {
       "pre_roll_ms": 300.0,
-      "post_roll_ms": 50.0,
+      "post_roll_ms": 800.0,
       "max_silence_ms": 1000.0,
       "max_segment_duration_ms": 30000.0,
       "max_segment_bytes": 5242880,
-      "queue_maxsize": 0
+      "queue_maxsize": 8
     },
     "stt": {
       "enabled": true,
-      "model": "avazir/faster-distil-whisper-large-v3-ru",
-      "device": "cuda",
-      "compute_type": "int8",
-      "download_root": "models/whisper",
+      "model_path": "models/gigaam-multilingual-v2",
+      "device": "auto",
+      "language": "ru",
+      "future_context_ms": 640,
       "blacklist_path": "config/blacklist.txt",
       "local_files_only": true,
-      "cpu_threads": null,
-      "num_workers": null,
-      "language": "ru",
-      "task": "transcribe",
-      "beam_size": null,
-      "best_of": null,
-      "patience": null,
-      "temperature": 0.0,
-      "temperature_increment_on_fallback": null,
-      "initial_prompt": null,
-      "condition_on_previous_text": false,
-      "compression_ratio_threshold": null,
-      "logprob_threshold": null,
-      "no_speech_threshold": null,
-      "length_penalty": null,
-      "max_initial_timestamp": null,
-      "suppress_tokens": null,
-      "suppress_blank": true,
-      "prompt_reset_on_temperature": false,
-      "vad_filter": false,
-      "vad_parameters": null,
-      "word_timestamps": false,
-      "without_timestamps": true,
-      "sample_rate": 16000,
-      "min_confidence": 0.35,
-      "stability_timeout_s": 1.2,
-      "queue_wait_s": 0.2,
-      "enable_punctuation": true
+      "queue_wait_s": 0.2
     }
   }
 }

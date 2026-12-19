@@ -2,138 +2,134 @@
 
 [English version](INSTALL.md)
 
-В этом руководстве рассматривается новая настройка Linux для Listener и дополнительная
-интеграция OpenClaw. Windows поддерживается через пример конфигурации в
-`config/config.windows.example.json`, но Linux PipeWire/PulseAudio является основным
-тестируемым путем.
+Базовая установка использует Linux, PipeWire и Python 3.12. Голосовой диалог
+ведёт Codex CLI. В разделе 3 описан и локальный режим. Раздел 7 нужен только для
+установок с OpenClaw. Пример для Windows — `config/config.windows.example.json`.
 
-## 1. Системные требования
+## 1. Системные зависимости
 
-- Python 3.12
-- Среда выполнения и заголовки PortAudio
-- PipeWire или PulseAudio для loopback/AEC в Linux
-- `pactl` для диагностики устройства/источника
-- Дополнительно: драйвер NVIDIA и совместимая с CUDA 12.8 сборка PyTorch для STT на GPU.
-- Дополнительно: CLI OpenClaw в `PATH`.
-- `pacat` (пакет `pulseaudio-utils`) или `pw-cat` (пакет `pipewire-bin`) для
-  изолированного воспроизведения нейронного TTS.
-- Дополнительно: команда `paplay` для воспроизведения WAV от Piper.
-
-Пакеты Ubuntu/Debian:
+Оставь штатный PipeWire. Установи библиотеки и средства сборки для WebRTC VAD.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y python3.12-venv python3-pip \
-  libportaudio2 portaudio19-dev pulseaudio-utils pipewire-bin jq
+sudo apt-get install -y build-essential libportaudio2 libsndfile1 pulseaudio-utils \
+  pipewire-bin ffmpeg ca-certificates jq
 ```
 
-## 2. Клонирование и создание `.venv`
+Для готовой сборки `sounddevice` достаточно `libportaudio2`. Пакет `portaudio19-dev`
+нужен при сборке расширения, которое запрашивает `portaudio.h`.
+
+## 2. Python 3.12 и профили
+
+Выполняй команды из корня Listener. Выбери один способ создания окружения.
+На Ubuntu 24.04 можно использовать системный Python 3.12.
 
 ```bash
-git clone <repository-url>
-cd Listener
-python3.12 -m venv .venv
-. .venv/bin/activate
+sudo apt-get install -y python3.12-venv python3.12-dev
+python3.12 -m venv .venv-py312-v1
+```
+
+Для Kubuntu 26.04 используй [uv](https://docs.astral.sh/uv/guides/install-python/).
+Этот вариант также работает на Ubuntu 24.04. Системный `/usr/bin/python3` останется прежним.
+
+```bash
+export UV_PYTHON_INSTALL_DIR="$PWD/.venv-python"
+uv python install 3.12 --no-bin
+uv venv --seed --python 3.12 --managed-python .venv-py312-v1
+```
+
+Выбери один профиль. Каждый устанавливает GigaAM, SpeechGate, LiveKit, Piper и `rutextnorm`.
+Для установки пакетов используй `python -m pip`. При прямом вызове `uv pip` дополнительный
+индекс Torch может скрыть нужную версию `setuptools` на PyPI.
+
+| Окружение | Файл зависимостей |
+| --- | --- |
+| CPU | `requirements.txt` |
+| NVIDIA CUDA 12.8 | `requirements-cu128-py312.txt` |
+| NVIDIA CUDA 12.8 + VoxCPM2 | `requirements-voxcpm2-cu128-py312.txt` |
+
+```bash
+. .venv-py312-v1/bin/activate
+python -m utils.doctor --system
 python -m pip install --upgrade pip
+profile=requirements.txt
+python -m pip install -r "$profile" -r requirements-test.txt
+python -m pip check
+python -m pytest -q
 ```
 
-Установите зависимости:
+В примере выбран CPU. Для NVIDIA замени значение `profile` на нужный файл из таблицы.
+`requirements-test.txt` нужен только для тестов. При первой установке после успешной
+проверки создай ссылку `ln -s .venv-py312-v1 .venv`. Служба и Piper используют её.
+При обновлении собирай окружение сразу в новом каталоге, запиши прежнюю цель
+`readlink .venv` и останови службу перед переключением. Если `.venv` уже ссылка,
+переключить её можно через `ln -sfn .venv-py312-v2 .venv`. Для отката верни прежнюю
+цель той же командой. Существующий каталог `.venv` сохрани отдельно.
+
+## 3. Локальные модели и проверка
 
 ```bash
-pip install -r requirements.txt
-pip install -r requirements-optional.txt
-```
-
-`requirements.txt` по умолчанию настроен на CUDA 12.8 PyTorch. На машине только с ЦП вы
-все равно можете запустить аудиоконвейер, но установите для устройств модели STT и
-речевого шлюза значение `cpu` в `config/config.json`.
-
-`requirements-optional.txt` теперь также устанавливает `piper-tts`, который используется
-встроенным Speaker, когда включены голосовые ответы.
-
-Основной `requirements.txt` также устанавливает `rutextnorm`. Listener использует его
-для узкой нормализации русских числовых фрагментов перед Piper, VoxCPM2 или CosyVoice3;
-отдельно устанавливать пакет в изолированные окружения нейронных моделей не нужно.
-
-## 3. Модели
-
-Веса моделей намеренно не отслеживаются в git. Конфигурация по умолчанию ожидает:
-
-- Silero VAD: `models/silero_vad_v6.jit`
-- Классификатор SpeechGate: `models/directed-ruElectra-small-fp16`
-- Кэш/корень Whisper: `models/whisper`
-
-Скачать Silero VAD:
-
-```bash
+.venv/bin/python -m utils.gigaam_model
+.venv/bin/python -m utils.gigaam_model --check
 .venv/bin/python utils/silero_vad_model_downloader.py
 ```
 
-Для Whisper либо:
+Первый вызов загружает недостающие файлы закреплённой версии
+[GigaAM Multilingual v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2)
+в `models/gigaam-multilingual-v2`. Проверка сверяет SHA-256 кода и весов без сети.
+Укажи абсолютный `audio.stt.model_path`, если снимок общий с другой программой.
+Окружения Python и память процессов остаются раздельными. По умолчанию Listener
+работает с локальными файлами, выбирает CUDA при наличии или CPU, при нехватке
+видеопамяти повторяет сегмент на CPU. На машине без GPU укажи для
+`speech_gate.model.device` значение `cpu`.
 
-- поместите совместимый локальный снимок под `models/whisper`;
-- установите `audio.stt.local_files_only=false` для первой загрузки модели;
-- или временно установите `audio.stt.enabled=false` во время тестирования остальной
-  части приложения.
+Положи классификатор с токенизатором в `models/directed-ruElectra-small-fp16/`.
+Для озвучки нужны `models/ru_RU-irina-medium.onnx` и `models/ru_RU-irina-medium.onnx.json`.
+При отсутствии голоса можно временно отключить `speaker.enabled`. Для озвучки файлов
+с Piper на основном канале установи профиль VoxCPM2 и задай
+`speaker.file_render.backend="voxcpm2"`. Пути к весам и WAV описаны в
+[инструкции по синтезу](docs/neural-tts_RUS.md). Старый профиль CosyVoice3
+`requirements-unified-cu128-py312.txt` пока требует `openai-whisper`.
 
-Для Speaker поместите модель Piper и её JSON-файл по путям
-`models/ru_RU-irina-medium.onnx{,.json}`. Стандартная команда использует Piper из
-собственной `.venv` Listener. Если модель ещё не готова, отключите Speaker при первом
-запуске:
+### Выбор ассистента
 
-```json
-{
-  "speaker": {
-    "enabled": false
-  }
-}
-```
-
-Для дополнительных бэкендов VoxCPM2 или Fun-CosyVoice3-0.5B вместо двух команд выше
-установите проверенный единый профиль Python 3.12:
+В `config/config.json` выбран `assistant.provider="codex"`. Установи
+[Codex CLI](https://developers.openai.com/codex/cli/) и выполни в терминале
+того же пользователя, под которым работает Listener
 
 ```bash
-pip install -r requirements-unified-cu128-py312.txt
+codex --version
+codex login status
+.venv/bin/python -m utils.doctor
 ```
 
-Модели сохраняют отдельные постоянные worker-процессы, но по умолчанию используют
-окружение Python Listener. Поместите их ресурсы в `models/tts/`, а референсные WAV — в
-`references/`; машинно-зависимые пути TTS в стандартном конфиге не нужны. Полное
-руководство по установке, ресурсам и откату —
-[docs/neural-tts_RUS.md](docs/neural-tts_RUS.md).
+Если вход ещё не выполнен, запусти `codex login` и выбери ChatGPT.
+Если команда недоступна службе, пропиши абсолютный путь в `assistant.codex_command`.
+Проверена версия CLI 0.146.0. Диагностика проверяет локальную авторизацию,
+библиотеки, веса, права на `state/` и аудиосервер без записи и отправки запросов модели.
+При ошибке возвращается код 1.
 
-Если вам нужна автономная установка Listener, используйте виртуальную среду Listener в
-качестве точки входа Piper:
+- **`codex`** передаёт текст принятых фраз в [`codex exec`](https://learn.chatgpt.com/docs/non-interactive-mode)
+  через stdin. При первом обращении создаётся отдельный диалог. До перезапуска
+  Listener продолжает его по точному ID. CLI может сохранять историю на диске.
+  История открытого чата IDE не используется. Для отключения отправки текста
+  выбери `local` до запуска микрофона.
+- **`local`** оставляет распознавание, SpeechGate и локальный API. Пересылка
+  ассистенту выключена. Доступность файлового синтеза зависит от настроек TTS.
+- **`openclaw`** включает отдельный путь из раздела 7. Для обратной совместимости
+  старые конфиги без секции `assistant` используют прежнюю схему.
 
-```json
-{
-  "speaker": {
-    "enabled": true,
-    "piper": {
-      "command": ".venv/bin/python3",
-      "model": "/absolute/path/to/voice-model.onnx"
-    }
-  }
-}
-```
-
-Для первого запуска только с процессором используйте:
-
-```json
-{
-  "speech_gate": {
-    "model": {
-      "device": "cpu"
-    }
-  },
-  "audio": {
-    "stt": {
-      "device": "cpu",
-      "compute_type": "int8"
-    }
-  }
-}
-```
+Listener запускает Codex из временного каталога в режиме `read-only`, без
+пользовательского `config.toml`. Для каждого голосового запроса отключены
+команды оболочки, снимок её окружения, веб-поиск, приложения, плагины и хуки.
+Это сокращает время запуска и действует только в процессе CLI, который создал Listener.
+В режиме SpeechGate `normal` фразы могут уходить в Codex без обращения по имени.
+В течение 10 секунд после принятого запроса фильтр также пропускает продолжение разговора.
+По умолчанию
+`assistant.timeout_s=120`. Только финальный ответ поступает в `llm/assistant_reply`.
+«Кодекс, стоп» прерывает локальный процесс, очищает очередь и останавливает речь.
+Выключение озвучки оставляет пересылку включённой. При ошибке Listener не повторяет
+фразу автоматически и не отправляет её другому провайдеру.
 
 ## 4. Аудиоустройства
 
@@ -217,7 +213,7 @@ curl -s http://127.0.0.1:18790/speaker/status | jq
 ## 6. Установка как службы
 
 Запустите Listener вручную один раз, прежде чем устанавливать его в качестве службы. Это
-значительно упрощает просмотр ошибок аудиоустройства, модели и конфигурации OpenClaw
+значительно упрощает просмотр ошибок аудиоустройства, модели и конфигурации ассистента
 непосредственно в терминале.
 
 После успешной ручной smoke-проверки установите службу Linux `systemd --user` для
@@ -255,50 +251,7 @@ journalctl --user -u listener.service -f
 компьютере. Свежие выпуски не включают этот файл, поэтому новая установка начинается с
 `config/config.json`.
 
-### Необязательное обновление PipeWire в Ubuntu 24.04
-
-Ubuntu 24.04 (Noble) пока оставляет PipeWire `1.0.5` в поддерживаемых apt-репозиториях.
-Listener не требует обновления дистрибутива для локализации сбоя аудиодрайвера:
-воспроизведение neural PCM и индикаторов уже вынесено в дочерние процессы
-`pacat`/`pw-cat`. Тем не менее на боевой машине запущен официальный upstream-тег
-PipeWire `1.6.8` (`b741e0c74f5436f0c925f7741140db0efd32cf4e`) как версионированный
-пользовательский runtime:
-
-```text
-~/.local/opt/pipewire-1.6.8
-~/.config/systemd/user/pipewire.service.d/10-local-1.6.8.conf
-~/.config/systemd/user/pipewire-pulse.service.d/10-local-1.6.8.conf
-```
-
-Сборка содержит daemon, Pulse-протокол, ALSA/udev SPA-модули, поддержку D-Bus и
-RTKit. Системный `wireplumber` остаётся менеджером сессии. Ubuntu-пакеты `1.0.5`
-под `/usr` намеренно сохранены для отката; достоверна версия работающего сервера,
-а не вывод `/usr/bin/pipewire --version`:
-
-```bash
-pw-cli info 0 | grep 'version:'
-pactl info | grep 'Server Name'
-systemctl --user show pipewire.service pipewire-pulse.service wireplumber.service \
-  -p Id -p MainPID -p ActiveState -p NRestarts
-```
-
-Для отката без удаления любой из установок:
-
-```bash
-systemctl --user stop listener.service
-mv ~/.config/systemd/user/pipewire.service.d/10-local-1.6.8.conf \
-  ~/.config/systemd/user/pipewire.service.d/10-local-1.6.8.conf.disabled
-mv ~/.config/systemd/user/pipewire-pulse.service.d/10-local-1.6.8.conf \
-  ~/.config/systemd/user/pipewire-pulse.service.d/10-local-1.6.8.conf.disabled
-systemctl --user daemon-reload
-systemctl --user restart pipewire.service wireplumber.service pipewire-pulse.service
-systemctl --user start listener.service
-```
-
-После любого перезапуска daemon PipeWire долгоживущим настольным клиентам вроде
-EasyEffects может потребоваться перезапуск, чтобы вновь создать виртуальные sink/source.
-
-## 7. Интеграция OpenClaw
+## 7. Дополнительная интеграция OpenClaw
 
 Listener отправляет принятые фразы на OpenClaw через:
 
@@ -310,6 +263,7 @@ openclaw gateway call chat.send
 
 ```json
 {
+  "assistant": {"provider": "openclaw"},
   "openclaw": {
     "enabled": true,
     "command": "openclaw",
@@ -392,6 +346,7 @@ Listener также автоматически считывает имя пом�
 
 ```bash
 . .venv/bin/activate
+python -m pip install -r requirements-test.txt
 python -m pytest -q
 ```
 

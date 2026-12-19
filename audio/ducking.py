@@ -9,7 +9,6 @@ import logging
 import math
 import os
 import subprocess
-import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -400,7 +399,10 @@ def _normalize_active_listener_output_streams_sync(
                 str(sink_input_id),
                 *[str(value) for value in target.volumes],
             )
-            _restore_route_settings_sync(target)
+            # A PID can identify a live stream, but its generic Python route
+            # key is shared. Only persist the dedicated Speaker identity.
+            if target.application_id == "speaker":
+                _restore_route_settings_sync(target)
             restored.append(sink_input_id)
         if restored or attempt + 1 >= max(1, int(retries)):
             if restored:
@@ -432,18 +434,6 @@ def _listener_output_route_targets() -> list[SinkInputVolume]:
             application_id="speaker",
         )
     ]
-    # WirePlumber metadata keys are case-sensitive.  ALSA's PipeWire plugin
-    # publishes the mixed-case application name below even though matching
-    # live sink-input properties is deliberately case-insensitive.
-    for application_name in sorted(_listener_python_route_application_names()):
-        targets.append(
-            SinkInputVolume(
-                sink_input_id=0,
-                volumes=[65536],
-                channel_names=["mono"],
-                application_name=application_name,
-            )
-        )
     return targets
 
 
@@ -1019,45 +1009,13 @@ def _is_speaker_sink_input(properties: dict[object, object]) -> bool:
     application_id = _property_text(properties.get("application.id")).casefold()
     application_name = _property_text(properties.get("application.name")).casefold()
     media_name = _property_text(properties.get("media.name")).casefold()
-    process_id = _property_text(properties.get("application.process.id"))
-    if application_id == "speaker" or (
-        application_name == "speaker" and media_name == "speaker tts"
-    ):
+    process_id = str(properties.get("application.process.id") or "").strip()
+    if application_id == "speaker":
         return True
-    if process_id and process_id == str(os.getpid()):
-        return True
-    if media_name == "alsa playback" and application_name in _listener_python_application_names():
-        return True
-    return False
-
-
-def _listener_python_application_names() -> set[str]:
-    return {
-        f"pipewire alsa [{executable_name}]".casefold()
-        for executable_name in _listener_python_executable_names()
-    }
-
-
-def _listener_python_route_application_names() -> set[str]:
-    return {
-        f"PipeWire ALSA [{executable_name}]"
-        for executable_name in _listener_python_executable_names()
-    }
-
-
-def _listener_python_executable_names() -> set[str]:
-    executable_names = {
-        os.path.basename(sys.executable).strip().casefold(),
-        os.path.basename(os.path.realpath(sys.executable)).strip().casefold(),
-    }
-    values: set[str] = set()
-    for executable_name in executable_names:
-        if not executable_name:
-            continue
-        values.add(executable_name)
-        if executable_name.startswith("python") and "." in executable_name:
-            values.add(executable_name.split(".", 1)[0])
-    return values
+    if process_id:
+        return process_id == str(os.getpid())
+    # A Python executable name is shared by unrelated ALSA clients.
+    return not application_id and application_name == "speaker" and media_name == "speaker tts"
 
 
 def _property_text(value: object) -> str:

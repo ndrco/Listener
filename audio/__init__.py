@@ -12,7 +12,7 @@ __all__ = [
     "WindowsAudioProcessor",
     "BufferedSpeechWriter",
     "SpeechSegment",
-    "WhisperEngine",
+    "GigaAMEngine",
 ]
 
 
@@ -21,7 +21,7 @@ def __getattr__(name: str) -> Any:
         return getattr(import_module(".microphone", __name__), name)
     if name in {"AudioProcessor", "ProcessedAudioFrame", "WindowsAudioProcessor"}:
         return getattr(import_module(".processing", __name__), name)
-    if name == "WhisperEngine":
+    if name == "GigaAMEngine":
         return getattr(import_module(".stt", __name__), name)
     if name in {"BufferedSpeechWriter", "SpeechSegment"}:
         return getattr(import_module(".writer", __name__), name)

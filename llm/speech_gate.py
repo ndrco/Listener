@@ -281,6 +281,8 @@ class SpeechDirectionGate:
                 path = self.root_path / path
             return path
 
+        if cfg.assistant.provider != "openclaw":
+            return None
         for candidate in self._discover_openclaw_identity_paths():
             if candidate.is_file():
                 return candidate

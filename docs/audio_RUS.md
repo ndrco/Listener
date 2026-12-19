@@ -263,11 +263,11 @@ VAD накапливает результаты `webrtcvad.is_speech` покад
 `audio.writer.BufferedSpeechWriter` подписывается на события `cfg.events.audio.processed_frame` и `cfg.events.audio.voice_activity`, накапливая PCM-кадры до, во время и после VAD-события. Это позволяет отправлять в движок распознавания речи сегменты без обрезанных начал и концов. Поведение настраивается через секцию `audio.buffer` в `config/config.json` (и, соответственно, `cfg.audio.buffer`):
 
 * `pre_roll_ms` — сколько миллисекунд PCM держать в кольцевом буфере до активации голоса;
-* `post_roll_ms` — длительность постбуфера после деактивации голоса до завершения сегмента;
+* `post_roll_ms` задаёт время ожидания продолжения после того, как VAD отметил тишину. В `config/config.json` установлено 800 мс при `min_silence_duration_ms=400`. Если VAD снова обнаружит голос за это время, фраза продолжится. Увеличение значения даёт больше времени на раздумье и замедляет реакцию в конце фразы, включая «Кодекс, стоп». Действует ограничение `max_silence_ms`.
 * `max_silence_ms` — максимально допустимая тишина между активными кадрами, по достижении которой сегмент завершается;
 * `max_segment_duration_ms` — ограничение на длительность одного сегмента (миллисекунды);
 * `max_segment_bytes` — максимальный размер сегмента в байтах (ограничивает накопленный PCM);
-* `queue_maxsize` — ограничение на количество подготовленных сегментов во внутренней очереди (0 — без ограничения).
+* `queue_maxsize` — число ожидающих сегментов (по умолчанию 8). При переполнении удаляется старейший. Неположительное значение возвращает лимит по умолчанию.
 
 Создать экземпляр можно через `BufferedSpeechWriter.from_config()`, который автоматически читает значения из `cfg.audio.buffer`.
 
@@ -281,7 +281,7 @@ VAD накапливает результаты `webrtcvad.is_speech` покад
 ## Связанные компоненты и тесты
 
 * Пакет `audio` содержит модули `microphone`, `processing`, `stt`, `writer` и служебные файлы вроде `config/silero_vad_config.json`.
-* Интеграционные и модульные проверки лежат в `tests/test_microphone.py`, `tests/test_audio_processing.py`, `tests/test_vad_pipeline.py`, `tests/test_vad_pipeline_local_vad.py`, `tests/test_windows_audio_processing.py`, `tests/test_audio_stt.py`, `tests/test_whisper_engine.py`, `tests/test_silero_vad_helper.py`, `tests/test_record.py`.
+* Интеграционные и модульные проверки лежат в `tests/test_microphone.py`, `tests/test_audio_processing.py`, `tests/test_vad_pipeline.py`, `tests/test_vad_pipeline_local_vad.py`, `tests/test_windows_audio_processing.py`, `tests/test_audio_stt.py`, `tests/test_gigaam_engine.py`, `tests/test_silero_vad_helper.py`, `tests/test_record.py`.
 * Конфигурация и схемы типов описаны в `core.config`.
 
 Используйте данный документ как точку входа при настройке, расширении и отладке аудио-подсистемы.
